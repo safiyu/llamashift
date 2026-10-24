@@ -325,6 +325,52 @@ def test_idle_reaper_skips_dedicated_and_in_flight_models(monkeypatch, models):
     assert killed == [9101]
 
 
+def test_touch_and_clear_model_activity():
+    process.touch_model_activity("test_m", port=9005, pid=12345)
+    ts, port = process.get_model_activity("test_m")
+    assert ts is not None
+    assert port == 9005
+    assert process._model_last_activity.get("test_m__pid") == 12345
+
+    process.clear_model_activity("test_m")
+    ts2, port2 = process.get_model_activity("test_m")
+    assert ts2 is None
+    assert port2 is None
+    assert "test_m__pid" not in process._model_last_activity
+
+
+def test_idle_reaper_skips_young_processes(monkeypatch, models):
+    models({"mod1": model_cfg("mod1", 19201)}, mode="multi_port")
+    running = {19201: {"pid": 9201}}
+    monkeypatch.setattr(process, "get_running_servers", lambda: running)
+    monkeypatch.setattr(process, "_cleanup_stale_tracked_processes", lambda: [])
+    monkeypatch.setattr(process, "get_process_cmdline",
+                        lambda pid: "llama-server --model /m/mod1.gguf --port 19201")
+    killed = []
+    monkeypatch.setattr(process, "kill_process", lambda pid: killed.append(pid) or True)
+
+    # Activity timestamp is old (> 900s)
+    process._model_last_activity["mod1"] = time.time() - 1000
+
+    # But process /proc/{pid} shows it was created only 10 seconds ago
+    monkeypatch.setattr(process.os.path, "exists", lambda p: True if "/proc/9201" in p else False)
+    monkeypatch.setattr(process.os.path, "getmtime", lambda p: time.time() - 10)
+    monkeypatch.setattr(process, "IS_LINUX", True)
+
+    # Reaper should skip it because proc_age (10s) < idle_timeout (60s)
+    assert process.reap_idle_models(60) == []
+    assert killed == []
+
+    # If PID changed from what was tracked, reaper updates activity instead of killing
+    process.touch_model_activity("mod1", 19201, pid=8888)
+    process._model_last_activity["mod1"] = time.time() - 1000  # old ts
+    monkeypatch.setattr(process.os.path, "getmtime", lambda p: time.time() - 2000)  # old proc
+    assert process.reap_idle_models(60) == []
+    assert killed == []
+    assert process._model_last_activity["mod1__pid"] == 9201
+    assert time.time() - process._model_last_activity["mod1"] < 5
+
+
 # ── 6a: VRAM fit ─────────────────────────────────────────────────────────
 
 def test_vram_check_warns_when_model_does_not_fit(monkeypatch):
@@ -357,6 +403,56 @@ def test_vram_estimator_failure_never_blocks(monkeypatch):
 
     monkeypatch.setattr(vram, "estimate_vram_usage", explode)
     assert SwitcherAPIHandler._vram_check("m", {"filename": "m.gguf"}, []) == ([], {})
+
+
+def test_get_free_vram_mib_vendor_filtering(monkeypatch):
+    fake_tele = {
+        "nvidia": {"mem_total": 8000.0, "mem_used": 2000.0},
+        "amd": {"mem_total": 32000.0, "mem_used": 12000.0},
+    }
+    monkeypatch.setattr(process, "get_gpu_telemetry", lambda: fake_tele)
+
+    # General (no cfg): sum of both (6000 + 20000 = 26000)
+    assert process.get_free_vram_mib() == 26000.0
+
+    # NVIDIA targeting via devices or gpu string
+    assert process.get_free_vram_mib({"devices": ["CUDA0"]}) == 6000.0
+    assert process.get_free_vram_mib({"gpu": "NVIDIA RTX 4060"}) == 6000.0
+
+    # AMD targeting via devices or gpu string
+    assert process.get_free_vram_mib({"devices": ["ROCm0"]}) == 20000.0
+    assert process.get_free_vram_mib({"gpu": "AMD R9700"}) == 20000.0
+
+
+def test_vram_check_isolates_different_gpu_vendors(monkeypatch, models):
+    models({
+        "rocm_model": model_cfg("rocm_model", 19000, devices=["ROCm0"], gpu="AMD R9700"),
+    })
+    fake_tele = {
+        "nvidia": {"mem_total": 8000.0, "mem_used": 2000.0},
+        "amd": {"mem_total": 32000.0, "mem_used": 12000.0},
+    }
+    monkeypatch.setattr(process, "get_gpu_telemetry", lambda: fake_tele)
+    monkeypatch.setattr(vram, "estimate_vram_usage", lambda cfg, *a, **k: {"total_mib": 5000.0})
+
+    # When incoming is on CUDA, stopping a ROCm model should not count towards free NVIDIA memory
+    cuda_cfg = {"filename": "cuda.gguf", "devices": ["CUDA0"], "gpu": "NVIDIA RTX 4060"}
+    warnings, info = SwitcherAPIHandler._vram_check("cuda_m", cuda_cfg, ["rocm_model"])
+    # Available should only be NVIDIA free (6000.0), NOT 6000 + 5000 from rocm_model
+    assert info["available_mib"] == 6000.0
+
+
+def test_vram_estimate_extracts_extra_args(monkeypatch):
+    # When model config specifies flags inside extraArgs, estimate_vram_usage should parse them
+    cfg = {
+        "filename": "fake.gguf",
+        "extraArgs": ["--cache-type-k", "q4_0", "--n-gpu-layers", "20", "--ctx-size", "8192"]
+    }
+    est = vram.estimate_vram_usage(cfg)
+    assert est["kv_quant"] == "q4_0"
+    assert est["ctx_size"] == 8192
+    assert est["n_gpu_layers"] == 20
+
 
 
 @pytest.fixture
@@ -654,3 +750,192 @@ def test_every_handler_called_in_api_py_is_defined():
     defined = set(re.findall(r"^\s+def (\w+)\(", src, re.M))
     called = set(re.findall(r"self\.(handle_\w+|send_json_response|send_error_response)\(", src))
     assert sorted(c for c in called if c not in defined) == []
+
+
+def test_do_post_pin_verify_success(monkeypatch):
+    import security
+    monkeypatch.setattr(security, "_is_rate_limited", lambda ip: False)
+    monkeypatch.setattr(security, "_is_account_locked", lambda ip: False)
+    salt = "testsalt123"
+    pin = "123456"
+    pin_hash = security._hash_pin(pin, salt)
+    monkeypatch.setitem(config._CONFIG, "pinHash", pin_hash)
+    monkeypatch.setitem(config._CONFIG, "pinSalt", salt)
+
+    payload = json.dumps({"action": "verify", "pin": pin}).encode("utf-8")
+    h = H(headers={"Content-Length": str(len(payload))}, command="POST")
+    h.path = "/api/pin"
+    h.rfile = io.BytesIO(payload)
+    h.do_POST()
+
+    assert len(h.sent) == 1
+    code, resp = h.sent[0]
+    assert code == 200
+    assert resp["success"] is True
+    assert resp["sessionValid"] is True
+    assert "sessionToken" in resp
+
+
+def test_do_post_pin_verify_invalid(monkeypatch):
+    import security
+    monkeypatch.setattr(security, "_is_rate_limited", lambda ip: False)
+    monkeypatch.setattr(security, "_is_account_locked", lambda ip: False)
+    salt = "testsalt123"
+    pin_hash = security._hash_pin("123456", salt)
+    monkeypatch.setitem(config._CONFIG, "pinHash", pin_hash)
+    monkeypatch.setitem(config._CONFIG, "pinSalt", salt)
+
+    payload = json.dumps({"action": "verify", "pin": "000000"}).encode("utf-8")
+    h = H(headers={"Content-Length": str(len(payload))}, command="POST")
+    h.path = "/api/pin"
+    h.rfile = io.BytesIO(payload)
+    h.do_POST()
+
+    assert len(h.sent) == 1
+    code, resp = h.sent[0]
+    assert code == 401
+    assert "Invalid PIN" in resp["error"]
+
+
+def test_do_post_pin_change(monkeypatch):
+    import security
+    monkeypatch.setattr(security, "_is_rate_limited", lambda ip: False)
+    monkeypatch.setattr(security, "_is_account_locked", lambda ip: False)
+    monkeypatch.setattr(config, "save_config", lambda cfg: None)
+    old_pin = "123456"
+    new_pin = "654321"
+    salt = "testsalt123"
+    pin_hash = security._hash_pin(old_pin, salt)
+    monkeypatch.setitem(config._CONFIG, "pinHash", pin_hash)
+    monkeypatch.setitem(config._CONFIG, "pinSalt", salt)
+
+    payload = json.dumps({"action": "change", "currentPin": old_pin, "newPin": new_pin}).encode("utf-8")
+    h = H(headers={"Content-Length": str(len(payload))}, command="POST")
+    h.path = "/api/pin"
+    h.rfile = io.BytesIO(payload)
+    h.do_POST()
+
+    assert len(h.sent) == 1
+    code, resp = h.sent[0]
+    assert code == 200
+    assert resp["success"] is True
+    # Verify new hash matches
+    new_hash = security._hash_pin(new_pin, config._CONFIG["pinSalt"])
+    assert config._CONFIG["pinHash"] == new_hash
+
+
+def test_do_post_admin_reset_pin(monkeypatch):
+    monkeypatch.setattr("main.reset_admin_pin", lambda pin: (True, "PIN reset successfully"))
+    payload = json.dumps({"newPin": "123456"}).encode("utf-8")
+    h = H(headers={"Content-Length": str(len(payload))}, command="POST")
+    h.path = "/api/admin/reset-pin"
+    h.rfile = io.BytesIO(payload)
+    h.do_POST()
+
+    assert len(h.sent) == 1
+    code, resp = h.sent[0]
+    assert code == 200
+    assert resp["success"] is True
+
+
+def test_do_post_models_import(models, monkeypatch):
+    models({})
+    monkeypatch.setattr(config, "save_config", lambda cfg: None)
+    incoming = {"m1": model_cfg("m1", 19001)}
+    payload = json.dumps({"models": incoming}).encode("utf-8")
+    h = H(headers={"Content-Length": str(len(payload))}, command="POST")
+    h.path = "/api/models/import"
+    h.rfile = io.BytesIO(payload)
+    h.do_POST()
+
+    assert len(h.sent) == 1
+    code, resp = h.sent[0]
+    assert code == 200
+    assert resp["success"] is True
+
+
+def test_get_model_context_stats(monkeypatch):
+    import urllib.request
+    from io import BytesIO
+
+    mock_slots = json.dumps([
+        {
+            "id": 0,
+            "n_ctx": 131072,
+            "n_prompt_tokens": 5000,
+            "next_token": [{"n_decoded": 1550}],
+        }
+    ]).encode("utf-8")
+
+    class MockResponse:
+        def __init__(self, data):
+            self.data = data
+        def read(self):
+            return self.data
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            pass
+
+    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=0.5: MockResponse(mock_slots))
+
+    res = process.get_model_context_stats(9000, 131072)
+    assert res["used"] == 6550
+    assert res["total"] == 131072
+    assert res["pct"] == 5.0
+    assert res["is_processing"] is False
+    assert res["task_id"] == -1
+
+    # Test error fallback
+    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=0.5: (_ for _ in ()).throw(Exception("connection refused")))
+    res_err = process.get_model_context_stats(9099, 65536)
+    assert res_err["used"] == 0
+    assert res_err["total"] == 65536
+    assert res_err["pct"] == 0.0
+    assert res_err["is_processing"] is False
+
+
+def test_is_model_processing_and_reaper_protection(monkeypatch, models):
+    import urllib.request
+
+    class MockResponse:
+        def __init__(self, data):
+            self.data = data
+        def read(self):
+            return self.data
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            pass
+
+    slots_processing = json.dumps([{"id": 0, "is_processing": True, "id_task": 3536}]).encode("utf-8")
+    slots_idle = json.dumps([{"id": 0, "is_processing": False, "id_task": 3536}]).encode("utf-8")
+
+    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=0.8: MockResponse(slots_processing))
+    assert process.is_model_processing(9000) is True
+
+    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=0.8: MockResponse(slots_idle))
+    assert process.is_model_processing(9000) is False
+
+    # Verify reaper skips killing when model is processing directly on port
+    models({"mod1": model_cfg("mod1", 19201)}, mode="multi_port")
+    running = {19201: {"pid": 9201}}
+    monkeypatch.setattr(process, "get_running_servers", lambda: running)
+    monkeypatch.setattr(process, "_cleanup_stale_tracked_processes", lambda: [])
+    monkeypatch.setattr(process, "get_process_cmdline",
+                        lambda pid: "llama-server --model /m/mod1.gguf --port 19201")
+    killed = []
+    monkeypatch.setattr(process, "kill_process", lambda pid: killed.append(pid) or True)
+    process.touch_model_activity("mod1", 19201, pid=9201)
+    process._model_last_activity["mod1"] = time.time() - 1000  # old activity (> 60s)
+    monkeypatch.setattr(process.os.path, "exists", lambda p: True if "/proc/9201" in p else False)
+    monkeypatch.setattr(process.os.path, "getmtime", lambda p: time.time() - 2000)  # old process
+    monkeypatch.setattr(process, "IS_LINUX", True)
+
+    # When is_model_processing is True, reaper must skip killing and reset activity
+    monkeypatch.setattr(process, "is_model_processing", lambda port: True)
+    assert process.reap_idle_models(60) == []
+    assert killed == []
+    assert time.time() - process._model_last_activity["mod1"] < 5
+
+

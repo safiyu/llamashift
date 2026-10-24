@@ -23,7 +23,7 @@ from collections import OrderedDict
 
 # ─── GGUF low-level helpers ──────────────────────────────────────────────
 
-GGUF_MAGIC = 0x4647474C  # "GGML" little-endian
+GGUF_MAGIC = 0x46554747  # "GGUF" little-endian
 GGUF_VERSION_3 = 3
 
 # GGUF value types (v3)
@@ -92,6 +92,35 @@ class _GGUFReader:
             return None
         return data.decode("utf-8", errors="replace")
 
+    def skip_value(self, vtype):
+        if vtype in (_GGUF_T_UINT8, _GGUF_T_INT8, _GGUF_T_BOOL):
+            self.f.seek(1, os.SEEK_CUR)
+        elif vtype in (_GGUF_T_UINT16, _GGUF_T_INT16):
+            self.f.seek(2, os.SEEK_CUR)
+        elif vtype in (_GGUF_T_UINT32, _GGUF_T_INT32, _GGUF_T_FLOAT32):
+            self.f.seek(4, os.SEEK_CUR)
+        elif vtype in (_GGUF_T_UINT64, _GGUF_T_INT64, _GGUF_T_FLOAT64):
+            self.f.seek(8, os.SEEK_CUR)
+        elif vtype == _GGUF_T_STRING:
+            ln = self.u64()
+            if ln:
+                self.f.seek(ln, os.SEEK_CUR)
+        elif vtype == _GGUF_T_ARRAY:
+            atype = self.u32()
+            alen = self.u64()
+            if atype is not None and alen:
+                if atype in (_GGUF_T_UINT8, _GGUF_T_INT8, _GGUF_T_BOOL):
+                    self.f.seek(alen * 1, os.SEEK_CUR)
+                elif atype in (_GGUF_T_UINT16, _GGUF_T_INT16):
+                    self.f.seek(alen * 2, os.SEEK_CUR)
+                elif atype in (_GGUF_T_UINT32, _GGUF_T_INT32, _GGUF_T_FLOAT32):
+                    self.f.seek(alen * 4, os.SEEK_CUR)
+                elif atype in (_GGUF_T_UINT64, _GGUF_T_INT64, _GGUF_T_FLOAT64):
+                    self.f.seek(alen * 8, os.SEEK_CUR)
+                else:
+                    for _ in range(alen):
+                        self.skip_value(atype)
+
     def read_value(self, vtype):
         if vtype in (_GGUF_T_UINT8, _GGUF_T_BOOL):
             return self.u8()
@@ -122,7 +151,20 @@ class _GGUFReader:
         if vtype == _GGUF_T_ARRAY:
             atype = self.u32()
             alen = self.u64()
-            if atype is None or alen is None or alen > 100000:
+            if atype is None or alen is None:
+                return []
+            if alen > 1000:
+                if atype in (_GGUF_T_UINT8, _GGUF_T_INT8, _GGUF_T_BOOL):
+                    self.f.seek(alen * 1, os.SEEK_CUR)
+                elif atype in (_GGUF_T_UINT16, _GGUF_T_INT16):
+                    self.f.seek(alen * 2, os.SEEK_CUR)
+                elif atype in (_GGUF_T_UINT32, _GGUF_T_INT32, _GGUF_T_FLOAT32):
+                    self.f.seek(alen * 4, os.SEEK_CUR)
+                elif atype in (_GGUF_T_UINT64, _GGUF_T_INT64, _GGUF_T_FLOAT64):
+                    self.f.seek(alen * 8, os.SEEK_CUR)
+                else:
+                    for _ in range(alen):
+                        self.skip_value(atype)
                 return []
             return [self.read_value(atype) for _ in range(alen)]
         return None
@@ -188,15 +230,28 @@ def parse_gguf_metadata(filepath):
                     return kv[n]
             return None
 
-        meta["arch"] = pick("general.architecture")
-        meta["n_layer"] = _to_int(pick("block_count", "n_layer"))
-        meta["n_head"] = _to_int(pick("attention.head_count"))
-        meta["n_head_kv"] = _to_int(pick("attention.head_count_kv"))
-        meta["n_embd"] = _to_int(pick("embedding_length"))
-        meta["n_ff"] = _to_int(pick("ffn_length"))
-        meta["n_ctx"] = _to_int(pick("context_length", "ctx_length"))
-        # head_dim = n_embd / n_head
-        if meta["n_embd"] and meta["n_head"]:
+        arch = pick("general.architecture")
+        meta["arch"] = arch
+
+        def pick_arch(*names):
+            candidates = []
+            for n in names:
+                if arch:
+                    candidates.append(f"{arch}.{n}")
+                candidates.append(n)
+            return pick(*candidates)
+
+        meta["n_layer"] = _to_int(pick_arch("block_count", "n_layer"))
+        meta["n_head"] = _to_int(pick_arch("attention.head_count", "head_count"))
+        meta["n_head_kv"] = _to_int(pick_arch("attention.head_count_kv", "head_count_kv"))
+        meta["n_embd"] = _to_int(pick_arch("embedding_length", "n_embd"))
+        meta["n_ff"] = _to_int(pick_arch("feed_forward_length", "ffn_length", "n_ff"))
+        meta["n_ctx"] = _to_int(pick_arch("context_length", "ctx_length"))
+        # head_dim = key_length or (n_embd // n_head)
+        key_len = _to_int(pick_arch("attention.key_length", "key_length"))
+        if key_len:
+            meta["head_dim"] = key_len
+        elif meta["n_embd"] and meta["n_head"]:
             meta["head_dim"] = meta["n_embd"] // meta["n_head"]
     except Exception:
         pass
@@ -251,9 +306,28 @@ def estimate_vram_usage(model_cfg, ctx_size=None, n_gpu_layers=None, kv_quant=No
     file_bytes = meta.get("file_size") or 0
     file_mib = file_bytes / (1024 * 1024)
 
-    ctx = int(ctx_size or model_cfg.get("ctxSize", 4096))
+    ctx = ctx_size or model_cfg.get("ctxSize")
+    if ctx is None:
+        extra = model_cfg.get("extraArgs") or []
+        for i, arg in enumerate(extra):
+            if arg in ("-c", "--ctx-size") and i + 1 < len(extra):
+                try:
+                    ctx = int(extra[i + 1])
+                    break
+                except (ValueError, TypeError):
+                    pass
+    ctx = int(ctx or 4096)
     n_parallel = int(model_cfg.get("nParallel", 1) or 1)
-    kv_quant = kv_quant or model_cfg.get("kvQuant", "f16")
+
+    if kv_quant is None:
+        kv_quant = model_cfg.get("kvQuant")
+        if not kv_quant:
+            extra = model_cfg.get("extraArgs") or []
+            for i, arg in enumerate(extra):
+                if arg in ("--cache-type-k", "-ctk") and i + 1 < len(extra):
+                    kv_quant = extra[i + 1]
+                    break
+    kv_quant = kv_quant or "f16"
     bpe = _kv_bytes_per_elem(kv_quant)
 
     n_layer = meta.get("n_layer")
@@ -268,7 +342,18 @@ def estimate_vram_usage(model_cfg, ctx_size=None, n_gpu_layers=None, kv_quant=No
         kv_mib = kv_bytes / (1024 * 1024)
 
     # ── Weights (GPU-resident portion) ──
-    ngl = model_cfg.get("nGpuLayers", 99)
+    ngl = model_cfg.get("nGpuLayers")
+    if ngl is None:
+        extra = model_cfg.get("extraArgs") or []
+        for i, arg in enumerate(extra):
+            if arg in ("-ngl", "--n-gpu-layers", "--gpu-layers") and i + 1 < len(extra):
+                try:
+                    ngl = int(extra[i + 1])
+                    break
+                except (ValueError, TypeError):
+                    pass
+    if ngl is None:
+        ngl = 99
     ngl = int(ngl) if n_gpu_layers is None else int(n_gpu_layers)
     total_layers = n_layer if n_layer else (ngl if ngl > 0 else 1)
     if ngl >= 99 or ngl >= total_layers:

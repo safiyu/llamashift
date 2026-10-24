@@ -188,8 +188,6 @@ class SwitcherAPIHandler(http.server.BaseHTTPRequestHandler):
             self.handle_api_logs(query)
         elif path == "/api/models/export":
             self.handle_api_models_export()
-        elif path == "/api/models/import":
-            self.handle_api_models_import_post()
         elif path == "/api/models":
             self.handle_api_models_get()
         elif path == "/api/pin" or path == "/api/pin/status":
@@ -278,7 +276,7 @@ class SwitcherAPIHandler(http.server.BaseHTTPRequestHandler):
 
         if path in ["/api/start", "/api/stop", "/api/stop_all", "/api/start_all",
                     "/api/config", "/api/mcp", "/api/restart", "/api/pin",
-                    "/api/admin/reset-pin", "/api/models"]:
+                    "/api/admin/reset-pin", "/api/models", "/api/models/import"]:
             content_length = int(self.headers.get('Content-Length', 0))
             body = self.rfile.read(content_length).decode('utf-8')
 
@@ -300,7 +298,8 @@ class SwitcherAPIHandler(http.server.BaseHTTPRequestHandler):
                 "/api/restart": lambda d: self.handle_api_restart(),
                 "/api/pin": lambda d: self.handle_api_pin(d),
                 "/api/models": lambda d: self.handle_api_models_post(d),
-                "/api/admin/reset-pin": lambda d: self.handle_api_admin_reset_pin(),
+                "/api/admin/reset-pin": lambda d: self.handle_api_admin_reset_pin(d),
+                "/api/models/import": lambda d: self.handle_api_models_import_post(d),
             }
             handler = handler_map.get(path)
             if handler:
@@ -387,8 +386,12 @@ class SwitcherAPIHandler(http.server.BaseHTTPRequestHandler):
         ]
 
         # ── KV-cache quantization (per-model kvQuant: f16 | q8_0 | q4_0) ──
+        extra_args = model_cfg.get("extraArgs") or []
+        extra_has_ctk = any(a in ("--cache-type-k", "-ctk") for a in extra_args)
+        extra_has_fa = any(a in ("--flash-attn", "-fa") for a in extra_args)
+
         kv_quant = (model_cfg.get("kvQuant") or "").strip().lower()
-        if kv_quant in ("q8_0", "q4_0", "q8_1", "q5_0", "q5_1", "bf16", "f16"):
+        if not extra_has_ctk and kv_quant in ("q8_0", "q4_0", "q8_1", "q5_0", "q5_1", "bf16", "f16"):
             if kv_quant != "f16":
                 cmd_args.extend([
                     "--cache-type-k", kv_quant,
@@ -396,7 +399,7 @@ class SwitcherAPIHandler(http.server.BaseHTTPRequestHandler):
                 ])
 
         # ── Flash attention (per-model flashAttention: bool) ──
-        if model_cfg.get("flashAttention"):
+        if not extra_has_fa and model_cfg.get("flashAttention"):
             cmd_args.extend(["--flash-attn", "on"])
 
         # ── Speculative decoding: draft model + draft GPU layers ──
@@ -571,6 +574,9 @@ class SwitcherAPIHandler(http.server.BaseHTTPRequestHandler):
                 with _active_processes_lock:
                     _active_processes.add(model_id)
 
+            from process import touch_model_activity
+            touch_model_activity(model_id, port, proc.pid)
+
             return proc, log_file
         except Exception as e:
             if proc is not None:
@@ -724,6 +730,11 @@ class SwitcherAPIHandler(http.server.BaseHTTPRequestHandler):
                 continue
 
             stats = get_process_stats(pid)
+            from process import get_model_context_stats
+            context_stats = get_model_context_stats(effective_port, cfg.get("ctxSize"))
+            if context_stats.get("is_processing"):
+                from process import touch_model_activity
+                touch_model_activity(model_id, effective_port, pid)
             active.append({
                 "id":        model_id,
                 "name":      cfg.get("name", model_id),
@@ -736,6 +747,7 @@ class SwitcherAPIHandler(http.server.BaseHTTPRequestHandler):
                 "cpu":       stats["cpu"],
                 "memory":    stats["mem"],
                 "uptime":    stats["uptime"],
+                "context":   context_stats,
             })
 
         self.send_json_response({"active": active})
@@ -746,6 +758,7 @@ class SwitcherAPIHandler(http.server.BaseHTTPRequestHandler):
             get_running_servers, get_host_stats, get_process_stats,
             get_process_cmdline, _process_matches_model,
             _cleanup_stale_tracked_processes, _mcp_process, _mcp_lock,
+            get_model_context_stats,
         )
 
         mode = get_global_mode()
@@ -776,18 +789,25 @@ class SwitcherAPIHandler(http.server.BaseHTTPRequestHandler):
                     pid = candidate_pid if is_running else None
 
             stats = {"cpu": 0.0, "mem": 0.0, "uptime": "Unknown"}
+            shared = mode == "single_port" and not cfg.get("dedicated")
+            eff_port = _CONFIG.get("masterPort", 9000) if shared else port
+            context_stats = {"used": 0, "total": cfg.get("ctxSize", 0), "pct": 0.0}
             if is_running:
                 stats = get_process_stats(pid)
+                context_stats = get_model_context_stats(eff_port, cfg.get("ctxSize"))
+                if context_stats.get("is_processing"):
+                    from process import touch_model_activity
+                    touch_model_activity(model_id, eff_port, pid)
 
-            shared = mode == "single_port" and not cfg.get("dedicated")
             status_list.append({
                 **cfg,
-                "effectivePort": _CONFIG.get("masterPort", 9000) if shared else port,
+                "effectivePort": eff_port,
                 "status": "running" if is_running else "stopped",
                 "pid": pid,
                 "cpu": stats["cpu"],
                 "memory": stats["mem"],
                 "uptime": stats["uptime"],
+                "context": context_stats,
             })
 
         mcp_running = False
@@ -937,17 +957,38 @@ class SwitcherAPIHandler(http.server.BaseHTTPRequestHandler):
             from config import MODELS, _CONFIG
             from process import get_free_vram_mib
 
-            free = get_free_vram_mib()
-            if not free:
-                return [], {}
             data_dir = _CONFIG.get("dataDir", "~/models")
             cfg = dict(target_model)
             cfg.setdefault("dataDir", data_dir)
+
+            try:
+                free = get_free_vram_mib(cfg)
+            except TypeError:
+                free = get_free_vram_mib()
+            if not free:
+                return [], {}
+
+            target_gpu = str(cfg.get("gpu", "")).lower()
+            target_devices = [str(d).lower() for d in cfg.get("devices", [])]
+            target_bin = str(cfg.get("binaryPath", "")).lower()
+            target_vendor = "nvidia" if ("nvidia" in target_gpu or "rtx" in target_gpu or any("cuda" in d for d in target_devices) or "cuda" in target_bin) else (
+                "amd" if ("amd" in target_gpu or "radeon" in target_gpu or any("rocm" in d or "hip" in d for d in target_devices) or "rocm" in target_bin) else None
+            )
+
             outgoing = 0.0
             for mid in outgoing_ids:
                 try:
                     ocfg = dict(MODELS[mid])
                     ocfg.setdefault("dataDir", data_dir)
+                    if target_vendor:
+                        ogpu = str(ocfg.get("gpu", "")).lower()
+                        odev = [str(d).lower() for d in ocfg.get("devices", [])]
+                        obin = str(ocfg.get("binaryPath", "")).lower()
+                        ovendor = "nvidia" if ("nvidia" in ogpu or "rtx" in ogpu or any("cuda" in d for d in odev) or "cuda" in obin) else (
+                            "amd" if ("amd" in ogpu or "radeon" in ogpu or any("rocm" in d or "hip" in d for d in odev) or "rocm" in obin) else None
+                        )
+                        if ovendor and ovendor != target_vendor:
+                            continue
                     outgoing += vram.estimate_vram_usage(ocfg)["total_mib"]
                 except Exception:
                     pass
@@ -1176,6 +1217,8 @@ class SwitcherAPIHandler(http.server.BaseHTTPRequestHandler):
             pid = running[port]["pid"]
 
         if kill_process(pid):
+            from process import clear_model_activity
+            clear_model_activity(model_id)
             actual_model_id = None
             with _log_lock:
                 if mode == "single_port":
@@ -1187,6 +1230,7 @@ class SwitcherAPIHandler(http.server.BaseHTTPRequestHandler):
                                     _model_processes.pop(mid, None)
                                     with _active_processes_lock:
                                         _active_processes.discard(mid)
+                                    clear_model_activity(mid)
                                     break
                             except Exception:
                                 pass
@@ -1263,8 +1307,10 @@ class SwitcherAPIHandler(http.server.BaseHTTPRequestHandler):
                     except (KeyError, TypeError):
                         pass
 
-        from process import _cleanup_stale_tracked_processes
+        from process import _cleanup_stale_tracked_processes, clear_model_activity
         _cleanup_stale_tracked_processes()
+        for mid in MODELS:
+            clear_model_activity(mid)
 
     def handle_api_start_all(self, data):
         from config import MODELS, _CONFIG, get_global_mode
@@ -1464,7 +1510,8 @@ class SwitcherAPIHandler(http.server.BaseHTTPRequestHandler):
         running = get_running_servers()
         mode = get_global_mode()
 
-        if mode == "multi_port" and model_id["port"] and model_id["port"] in running:
+        target_port = MODELS[model_id].get("port")
+        if mode == "multi_port" and target_port and target_port in running:
             self.send_error_response(
                 409, f"Model '{model_id}' is currently running. "
                      f"Please stop it first.")
@@ -1483,6 +1530,9 @@ class SwitcherAPIHandler(http.server.BaseHTTPRequestHandler):
             _CONFIG["models"].pop(model_id, None)
             invalidate_models_cache()
         save_config(_CONFIG)
+
+        from process import clear_model_activity
+        clear_model_activity(model_id)
 
         with _proc_lock:
             _model_processes.pop(model_id, None)
@@ -1540,13 +1590,14 @@ class SwitcherAPIHandler(http.server.BaseHTTPRequestHandler):
                     "Rate limit exceeded. Please try again later.")
                 return
 
-            try:
-                content_length = int(self.headers.get('Content-Length', 0))
-                body = self.rfile.read(content_length).decode('utf-8')
-                data = json.loads(body)
-            except (json.JSONDecodeError, ValueError):
-                self.send_error_response(400, "Invalid JSON in request body")
-                return
+            if data is None:
+                try:
+                    content_length = int(self.headers.get('Content-Length', 0))
+                    body = self.rfile.read(content_length).decode('utf-8') if content_length > 0 else ""
+                    data = json.loads(body) if body else {}
+                except (json.JSONDecodeError, ValueError):
+                    self.send_error_response(400, "Invalid JSON in request body")
+                    return
 
             action = data.get("action", "")
 
@@ -1647,6 +1698,7 @@ class SwitcherAPIHandler(http.server.BaseHTTPRequestHandler):
                     401, "Invalid or expired session")
 
             elif action == "change":
+                from config import _CONFIG, _config_lock, save_config
                 current_pin = data.get("currentPin", "")
                 new_pin = data.get("newPin", "")
 
@@ -1671,7 +1723,6 @@ class SwitcherAPIHandler(http.server.BaseHTTPRequestHandler):
                 new_salt = secrets.token_hex(16)
                 new_pin_hash = _hash_pin(new_pin, new_salt)
 
-                from config import _config_lock, save_config
                 with _config_lock:
                     _CONFIG["pinHash"] = new_pin_hash
                     _CONFIG["pinSalt"] = new_salt
@@ -1688,11 +1739,12 @@ class SwitcherAPIHandler(http.server.BaseHTTPRequestHandler):
                     "Invalid action. Use 'verify', 'set', "
                     "'verify-session', or 'change'")
 
-    def handle_api_admin_reset_pin(self):
+    def handle_api_admin_reset_pin(self, data=None):
         try:
-            content_length = int(self.headers.get('Content-Length', 0))
-            body = self.rfile.read(content_length).decode('utf-8')
-            data = json.loads(body)
+            if data is None:
+                content_length = int(self.headers.get('Content-Length', 0))
+                body = self.rfile.read(content_length).decode('utf-8') if content_length > 0 else ""
+                data = json.loads(body) if body else {}
 
             new_pin = data.get("newPin")
             if not new_pin or len(new_pin) < 4:
@@ -1725,11 +1777,12 @@ class SwitcherAPIHandler(http.server.BaseHTTPRequestHandler):
             "filename": "llamashift-models-export.json",
         })
 
-    def handle_api_models_import_post(self):
+    def handle_api_models_import_post(self, data=None):
         try:
-            content_length = int(self.headers.get('Content-Length', 0))
-            body = self.rfile.read(content_length).decode('utf-8')
-            data = json.loads(body)
+            if data is None:
+                content_length = int(self.headers.get('Content-Length', 0))
+                body = self.rfile.read(content_length).decode('utf-8') if content_length > 0 else ""
+                data = json.loads(body) if body else {}
             self.handle_api_models_import(data)
         except json.JSONDecodeError:
             self.send_error_response(

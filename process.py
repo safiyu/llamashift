@@ -151,8 +151,8 @@ _idle_reaper_thread = None
 _idle_reaper_stop = threading.Event()
 
 
-def touch_model_activity(model_id, port=None):
-    """Record activity for *model_id* (optionally recording its port).
+def touch_model_activity(model_id, port=None, pid=None):
+    """Record activity for *model_id* (optionally recording its port and pid).
 
     Called on every proxied inference request and on manual start, so the
     idle reaper only reclaims models that are genuinely unused.
@@ -162,6 +162,16 @@ def touch_model_activity(model_id, port=None):
         _model_last_activity[model_id] = now
         if port is not None:
             _model_last_activity[f"{model_id}__port"] = port
+        if pid is not None:
+            _model_last_activity[f"{model_id}__pid"] = pid
+
+
+def clear_model_activity(model_id):
+    """Clear activity tracking for *model_id* when it is stopped or unloaded."""
+    with _model_activity_lock:
+        _model_last_activity.pop(model_id, None)
+        _model_last_activity.pop(f"{model_id}__port", None)
+        _model_last_activity.pop(f"{model_id}__pid", None)
 
 
 def get_model_activity(model_id):
@@ -185,6 +195,24 @@ def wait_for_port_free(port, timeout=10):
             _sock.close()
         time.sleep(0.5)
     print(f"[port] Port {port} still in use after {timeout}s, proceeding anyway")
+
+def is_model_processing(port):
+    """Check if the model on *port* is currently processing a task according to /slots."""
+    try:
+        import urllib.request
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{int(port)}/slots",
+            headers={"User-Agent": "llamashift"}
+        )
+        with urllib.request.urlopen(req, timeout=0.8) as r:
+            slots = json.loads(r.read())
+            if isinstance(slots, list):
+                for s in slots:
+                    if s.get("is_processing"):
+                        return True
+    except Exception:
+        pass
+    return False
 
 
 def reap_idle_models(idle_timeout_seconds):
@@ -232,15 +260,37 @@ def reap_idle_models(idle_timeout_seconds):
         ts, _ = get_model_activity(mid)
         if ts is None:
             continue  # never touched via proxy/UI — leave it alone
+
+        # Check process age — a process cannot be idle longer than its total runtime
+        try:
+            if IS_LINUX and os.path.exists(f"/proc/{pid}"):
+                proc_age = now - os.path.getmtime(f"/proc/{pid}")
+                if proc_age < idle_timeout_seconds:
+                    continue
+        except Exception:
+            pass
+
+        with _model_activity_lock:
+            tracked_pid = _model_last_activity.get(f"{mid}__pid")
+        if tracked_pid is not None and tracked_pid != pid:
+            # Different process instance than what was recorded; update activity instead of killing
+            touch_model_activity(mid, port, pid)
+            continue
+
         if now - ts < idle_timeout_seconds:
             continue
         if MODELS[mid].get("dedicated") and not reap_dedicated:
             continue
         if inflight_count(port):
             continue  # a long stream is still being served
+        if is_model_processing(port):
+            print(f"[reaper] Model {mid} is busy processing on port {port}, skipping reap")
+            touch_model_activity(mid, port, pid)
+            continue
         print(f"[reaper] Model {mid} idle for {int(now - ts)}s "
               f"(> {int(idle_timeout_seconds)}s), unloading")
         reaped.append(mid)
+        clear_model_activity(mid)
         with _proc_lock:
             _model_processes.pop(mid, None)
             with _active_processes_lock:
@@ -432,6 +482,52 @@ def get_process_stats(pid):
     except Exception:
         pass
     return {"cpu": 0.0, "mem": 0.0, "uptime": "Unknown"}
+
+
+def get_model_context_stats(port, default_ctx=None):
+    """Retrieve current context usage from llama-server /slots endpoint."""
+    try:
+        import urllib.request
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{int(port)}/slots",
+            headers={"User-Agent": "llamashift"}
+        )
+        with urllib.request.urlopen(req, timeout=0.5) as r:
+            slots = json.loads(r.read())
+            if isinstance(slots, list) and slots:
+                total_used = 0
+                max_ctx = 0
+                is_processing = False
+                task_id = -1
+                for s in slots:
+                    if s.get("is_processing"):
+                        is_processing = True
+                    tid = s.get("id_task", -1)
+                    if tid is not None and isinstance(tid, int) and tid > task_id:
+                        task_id = tid
+                    n_ctx = s.get("n_ctx", 0)
+                    if n_ctx > max_ctx:
+                        max_ctx = n_ctx
+                    prompt_tokens = s.get("n_prompt_tokens", 0)
+                    decoded_tokens = 0
+                    next_token = s.get("next_token", [])
+                    if next_token and isinstance(next_token, list) and len(next_token) > 0:
+                        decoded_tokens = next_token[0].get("n_decoded", 0)
+                    total_used += (prompt_tokens + decoded_tokens)
+                if not max_ctx and default_ctx:
+                    max_ctx = int(default_ctx)
+                pct = round((total_used / max_ctx * 100), 1) if max_ctx > 0 else 0.0
+                return {
+                    "used": total_used,
+                    "total": max_ctx,
+                    "pct": pct,
+                    "is_processing": is_processing,
+                    "task_id": task_id,
+                }
+    except Exception:
+        pass
+    tot = int(default_ctx) if default_ctx else 0
+    return {"used": 0, "total": tot, "pct": 0.0, "is_processing": False, "task_id": -1}
 
 
 def get_host_stats():
@@ -672,10 +768,28 @@ def _get_nvidia_power_fallback():
     return 0.0
 
 
-def get_free_vram_mib():
-    """Free VRAM in MiB summed over the NVIDIA and AMD GPUs seen by telemetry; None if unknown."""
+def get_free_vram_mib(model_cfg=None):
+    """Free VRAM in MiB for the GPU used by model_cfg, or summed over all GPUs if unknown/None."""
     try:
         tele = get_gpu_telemetry() or {}
+        vendor_filter = None
+        if isinstance(model_cfg, dict):
+            gpu_str = str(model_cfg.get("gpu", "")).lower()
+            devices = [str(d).lower() for d in model_cfg.get("devices", [])]
+            bin_path = str(model_cfg.get("binaryPath", "")).lower()
+
+            if "nvidia" in gpu_str or "rtx" in gpu_str or any("cuda" in d for d in devices) or "cuda" in bin_path:
+                vendor_filter = "nvidia"
+            elif "amd" in gpu_str or "radeon" in gpu_str or any("rocm" in d or "hip" in d for d in devices) or "rocm" in bin_path:
+                vendor_filter = "amd"
+
+        if vendor_filter and vendor_filter in tele and isinstance(tele[vendor_filter], dict):
+            gpu = tele[vendor_filter]
+            total = float(gpu.get("mem_total", 0) or 0)
+            used = float(gpu.get("mem_used", 0) or 0)
+            if total > 0:
+                return max(0.0, total - used)
+
         free = 0.0
         for vendor in ("nvidia", "amd"):
             gpu = tele.get(vendor)
@@ -977,7 +1091,7 @@ def get_process_cmdline(pid):
                         return line.split("=", 1)[1].strip('" ')
             return ""
         elif IS_MACOS:
-            res = subprocess.run(["ps", "-p", str(pid), "-o", "args="],
+            res = subprocess.run(["ps", "-ww", "-p", str(pid), "-o", "args="],
                                  capture_output=True, text=True, timeout=5)
             return res.stdout.strip() if res.returncode == 0 else ""
         return ""
@@ -1100,7 +1214,7 @@ def is_llama_server(pid):
             return False
         else:
             res = subprocess.run(
-                ["ps", "-p", str(pid), "-o", "args="],
+                ["ps", "-ww", "-p", str(pid), "-o", "args="],
                 capture_output=True, text=True
             )
             return res.returncode == 0 and "llama-server" in res.stdout

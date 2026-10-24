@@ -41,8 +41,12 @@ Thumbs.db
 *.log
 logs/
 
-# Local scripts
+# Local scripts & model directories
 llama.sh
+Nemotron-3.5-Bolt-74B-24GB-GGUF/
+Nemotron-3.5-Bolt-74B-24GB-GGUF
+OrcaSAQ-2-Cyber-27B-Uncensored-GGUF/
+OrcaSAQ-2-Cyber-27B-Uncensored-GGUF
 
 # Local config (use config.json.template as a starting point)
 config.json

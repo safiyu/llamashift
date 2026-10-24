@@ -16,6 +16,9 @@ _ws_lock = threading.Lock()
 # Background task interval for telemetry broadcast (seconds)
 _TELEMETRY_INTERVAL = 2.0
 
+# Tracks last seen llama-server task_id per port to detect direct activity
+_port_last_task_id = {}
+
 
 async def _ws_broadcast(data: dict):
     """Broadcast telemetry data to all connected WebSocket clients."""
@@ -61,7 +64,7 @@ def _get_status_snapshot() -> dict:
     from process import (
         get_running_servers, get_host_stats, get_gpu_telemetry,
         get_process_cmdline, _process_matches_model, _cleanup_stale_tracked_processes,
-        get_process_stats, _mcp_process, _mcp_lock
+        get_process_stats, _mcp_process, _mcp_lock, get_model_context_stats,
     )
     
     mode = get_global_mode()
@@ -99,8 +102,21 @@ def _get_status_snapshot() -> dict:
                 pid = candidate_pid if is_running else None
 
         stats = {"cpu": 0.0, "mem": 0.0, "uptime": "Unknown"}
+        shared = mode == "single_port" and not config.get("dedicated")
+        eff_port = _CONFIG.get("masterPort", 9000) if shared else port
+        context_stats = {"used": 0, "total": config.get("ctxSize", 0), "pct": 0.0}
         if is_running:
             stats = get_process_stats(pid)
+            context_stats = get_model_context_stats(eff_port, config.get("ctxSize"))
+            if context_stats.get("is_processing"):
+                from process import touch_model_activity
+                touch_model_activity(model_id, eff_port, pid)
+            else:
+                tid = context_stats.get("task_id", -1)
+                if tid is not None and tid != -1 and tid != _port_last_task_id.get(eff_port):
+                    _port_last_task_id[eff_port] = tid
+                    from process import touch_model_activity
+                    touch_model_activity(model_id, eff_port, pid)
 
         status_list.append({
             **config,
@@ -108,7 +124,8 @@ def _get_status_snapshot() -> dict:
             "pid": pid,
             "cpu": stats["cpu"],
             "memory": stats["mem"],
-            "uptime": stats["uptime"]
+            "uptime": stats["uptime"],
+            "context": context_stats,
         })
 
     mcp_running = False

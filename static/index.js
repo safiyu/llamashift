@@ -1298,6 +1298,13 @@ function updateGpuCard(prefix, gpuData) {
     }
 }
 
+function formatTokensShort(n) {
+    if (typeof n !== 'number' || isNaN(n) || n === 0) return '0';
+    if (n >= 1048576) return (n / 1048576).toFixed(1) + 'M';
+    if (n >= 1024) return (n / 1024).toFixed(1) + 'k';
+    return n.toString();
+}
+
 function createModelCardDOM(model) {
     const card = document.createElement('div');
     card.id = `card-${model.id}`;
@@ -1402,6 +1409,20 @@ function createModelCardDOM(model) {
                 <span class="stat-label">Memory</span>
                 <span class="stat-value" id="mem-${model.id}">--</span>
             </div>
+            <div class="stat-box stat-box-ctx">
+                <span class="stat-label">Context</span>
+                <span class="stat-value" id="ctx-${model.id}" title="Current context tokens / total context window">--</span>
+            </div>
+        </div>
+
+        <div class="context-bar-wrap" id="ctx-wrap-${model.id}" style="display: none;">
+            <div class="context-bar-header">
+                <span class="context-bar-label"><i class="fa-solid fa-brain"></i> CURRENT CONTEXT</span>
+                <span class="context-bar-text" id="ctx-text-${model.id}">0 / 0 tokens (0%)</span>
+            </div>
+            <div class="context-bar-track">
+                <div class="context-bar-fill" id="ctx-fill-${model.id}" style="width: 0%;"></div>
+            </div>
         </div>
 
         <div class="gpu-details-row" id="uptime-row-${model.id}" style="display: none;">
@@ -1441,6 +1462,10 @@ function updateModelCardDOM(model) {
     const cpuVal = document.getElementById(`cpu-${model.id}`);
     const memVal = document.getElementById(`mem-${model.id}`);
     const uptimeVal = document.getElementById(`uptime-${model.id}`);
+    const ctxVal = document.getElementById(`ctx-${model.id}`);
+    const ctxWrap = document.getElementById(`ctx-wrap-${model.id}`);
+    const ctxText = document.getElementById(`ctx-text-${model.id}`);
+    const ctxFill = document.getElementById(`ctx-fill-${model.id}`);
     const toggleBtn = document.getElementById(`btn-toggle-${model.id}`);
     const chatBtn = document.getElementById(`btn-chat-${model.id}`);
 
@@ -1467,6 +1492,38 @@ function updateModelCardDOM(model) {
         memVal.textContent = `${model.memory}%`;
         uptimeVal.textContent = model.uptime;
 
+        if (model.context && model.context.total > 0) {
+            const used = model.context.used || 0;
+            const total = model.context.total || 0;
+            const pct = model.context.pct !== undefined ? model.context.pct : (total > 0 ? Number(((used / total) * 100).toFixed(1)) : 0);
+
+            if (ctxVal) {
+                ctxVal.textContent = `${formatTokensShort(used)} / ${formatTokensShort(total)}`;
+                ctxVal.title = `${used.toLocaleString()} / ${total.toLocaleString()} tokens (${pct}%)`;
+            }
+            if (ctxWrap) ctxWrap.style.display = 'block';
+            if (ctxText) {
+                ctxText.textContent = `${used.toLocaleString()} / ${total.toLocaleString()} tokens (${pct}%)`;
+            }
+            if (ctxFill) {
+                const clampedPct = Math.min(100, Math.max(0, pct));
+                ctxFill.style.width = `${clampedPct}%`;
+                if (clampedPct > 85) {
+                    ctxFill.style.background = 'var(--rose-neon, #ff3366)';
+                    ctxFill.style.boxShadow = '0 0 8px var(--rose-glow, rgba(255, 51, 102, 0.4))';
+                } else if (clampedPct > 65) {
+                    ctxFill.style.background = 'var(--amber-neon, #f59e0b)';
+                    ctxFill.style.boxShadow = '0 0 8px var(--amber-glow, rgba(245, 158, 11, 0.4))';
+                } else {
+                    ctxFill.style.background = 'var(--amd-neon, #00f3ff)';
+                    ctxFill.style.boxShadow = '0 0 8px var(--amd-glow, rgba(0, 243, 255, 0.4))';
+                }
+            }
+        } else {
+            if (ctxVal) ctxVal.textContent = model.ctxSize ? `${formatTokensShort(model.ctxSize)} ctx` : '--';
+            if (ctxWrap) ctxWrap.style.display = 'none';
+        }
+
         if (chatBtn) chatBtn.style.display = 'inline-flex';
 
         toggleBtn.className = 'btn btn-stop';
@@ -1483,6 +1540,7 @@ function updateModelCardDOM(model) {
 
         statsBox.style.display = 'none';
         uptimeRow.style.display = 'none';
+        if (ctxWrap) ctxWrap.style.display = 'none';
 
         if (cmdWrap) {
             cmdWrap.style.display = 'block';
@@ -1888,7 +1946,7 @@ async function handleSendChat() {
                 const dataStr = trimmed.slice(6); // remove 'data: ' prefix
                 if (dataStr === '[DONE]') {
                     // Stream complete
-                    appState.chatHistory.push({ role: 'assistant', content: fullReply });
+                    appState.chatHistory.push({ role: 'assistant', content: fullReply.replace(/<thinking>[\s\S]*?<\/thinking>/g, '') });
                     const titleEl = document.getElementById(`${assistantId}-name`);
                     if (titleEl) {
                         titleEl.innerHTML = `<span class="chat-model-badge">${escapeHtml(selectedModel.name)}</span>`;
@@ -1902,9 +1960,15 @@ async function handleSendChat() {
                     const json = JSON.parse(dataStr);
                     const delta = json.choices?.[0]?.delta?.content;
                     if (delta) {
+                        // Accumulate raw content (including thinking tags) for history
                         fullReply += delta;
+
+                        // Strip DeepSeek thinking tags from visible output
+                        // llama.cpp with --reasoning-format deepseek outputs reasoning between <thinking> and </thinking>
+                        const visibleContent = delta.replace(/<thinking>[\s\S]*?<\/thinking>/g, '');
+
                         if (contentEl) {
-                            contentEl.textContent = fullReply;
+                            contentEl.textContent = visibleContent;
                             // Auto-scroll
                             body.scrollTop = body.scrollHeight;
                         }
@@ -2019,6 +2083,7 @@ function resetInputState() {
 }
 
 function escapeHtml(text) {
+    if (text === null || text === undefined) return "";
     return text
         .replace(/&/g, "&amp;")
         .replace(/</g, "&lt;")
