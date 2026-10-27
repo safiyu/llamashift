@@ -12,7 +12,10 @@ from typing import Any
 
 import httpx
 
-from mcp.server.fastmcp import FastMCP
+try:
+    from mcp.server.fastmcp import FastMCP
+except (ImportError, ModuleNotFoundError):
+    from mcp.server.mcpserver import MCPServer as FastMCP
 
 # =============================================================================
 # Logging
@@ -552,11 +555,22 @@ def run_mcp_server(port: int | None = None, host: str | None = None) -> None:
 
     logger.info("MCP Server starting on http://%s:%d", host or "*", port)
 
-    # The official SDK takes host and port from settings, not from run()
-    mcp.settings.port = port
-    if host:
-        mcp.settings.host = host
-    mcp.run(transport="sse")
+    # In MCP 1.x port/host lived on mcp.settings; in 2.x they are passed to run()
+    if hasattr(mcp.settings, "port"):
+        try:
+            mcp.settings.port = port
+        except Exception:
+            pass
+    if host and hasattr(mcp.settings, "host"):
+        try:
+            mcp.settings.host = host
+        except Exception:
+            pass
+
+    try:
+        mcp.run(transport="sse", port=port, host=host or "0.0.0.0")
+    except TypeError:
+        mcp.run(transport="sse")
 
 
 if __name__ == "__main__":

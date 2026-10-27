@@ -82,6 +82,7 @@ class ServerProc:
         self.log = open(self.log_path, "w")
         proc_env = {**os.environ, "HOME": os.path.join(self.workdir, "home"),
                     "WS_PORT": str(self.ws_port), "MCP_PORT": str(self.mcp_port),
+                    "PYTHONPATH": os.pathsep.join([ROOT] + sys.path),
                     "PYTHONUNBUFFERED": "1", **(env or {})}
         self.proc = subprocess.Popen([sys.executable, os.path.join(ROOT, entry)], cwd=self.workdir,
                                      env=proc_env, stdout=self.log, stderr=subprocess.STDOUT)
@@ -112,7 +113,7 @@ class ServerProc:
             except subprocess.TimeoutExpired:
                 self.proc.kill()
         # model servers run in their own sessions; only kill ones that belong to this sandbox
-        out = subprocess.run(["ps", "-eo", "pid,args"], capture_output=True, text=True).stdout
+        out = subprocess.run(["ps", "-eo", "pid,args", "-ww"], capture_output=True, text=True).stdout
         for line in out.splitlines()[1:]:
             pid, _, args = line.strip().partition(" ")
             if self.workdir in args and "llama-server" in args:

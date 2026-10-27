@@ -778,6 +778,22 @@
     color: #fff;
 }
 
+.model-card-actions .btn-delete {
+    flex: 0 0 auto;
+    width: auto;
+    padding: 0 0.8rem;
+    color: var(--text-critical, #ff4d4d);
+    border-color: rgba(255, 77, 77, 0.2);
+    background: rgba(255, 77, 77, 0.05);
+}
+
+.model-card-actions .btn-delete:hover {
+    background: rgba(255, 77, 77, 0.2);
+    border-color: rgba(255, 77, 77, 0.5);
+    color: #ff6666;
+    box-shadow: 0 0 10px rgba(255, 77, 77, 0.25);
+}
+
 .model-card-actions .btn-start {
     flex: 1;
 }

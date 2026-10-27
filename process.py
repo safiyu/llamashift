@@ -7,6 +7,7 @@ Handles cross-platform process detection, stats, GPU telemetry, and process life
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -804,6 +805,101 @@ def get_free_vram_mib(model_cfg=None):
         return None
 
 
+_cached_amd_gpu_names = {}
+
+
+def _parse_amdsmi_val(v, default=0.0):
+    """Safely extracts a numeric float value from amd-smi / rocm-smi outputs."""
+    if v is None:
+        return default
+    if isinstance(v, (int, float)):
+        return float(v)
+    if isinstance(v, dict):
+        val = v.get("value", default)
+        unit = str(v.get("unit", "")).strip().upper()
+        if val in ("N/A", "NA", "None", None):
+            return default
+        try:
+            val = float(val)
+        except (ValueError, TypeError):
+            return default
+        if unit in ("B", "BYTES"):
+            return val / (1024 * 1024)
+        if unit in ("KB", "KIB"):
+            return val / 1024
+        if unit in ("GB", "GIB"):
+            return val * 1024
+        return val
+    s = str(v).replace("\u00b0C", "").replace("W", "").replace("%", "").replace("MB", "").replace("MiB", "").strip()
+    if s.lower() in ("n/a", "na", "none", ""):
+        return default
+    try:
+        return float(s)
+    except (ValueError, TypeError):
+        return default
+
+
+def _rocminfo_detect_devices():
+    """Enumerates AMD GPUs and their VRAM via rocminfo."""
+    try:
+        res = subprocess.run(["rocminfo"], capture_output=True, text=True, timeout=5)
+        if res.returncode != 0 or not res.stdout.strip():
+            return []
+        agents = []
+        curr = None
+        curr_pool = None
+        for line in res.stdout.splitlines():
+            line_s = line.strip()
+            if line_s.startswith("Agent ") and not line_s.startswith("Agent Type"):
+                if curr and curr.get("device_type") == "GPU":
+                    agents.append(curr)
+                curr = {"device_type": None, "name": None, "marketing_name": None, "pools": []}
+                curr_pool = None
+                continue
+            if curr is None:
+                continue
+            if line_s.startswith("Pool "):
+                curr_pool = {}
+                curr["pools"].append(curr_pool)
+                continue
+            if ":" in line_s:
+                parts = line_s.split(":", 1)
+                k = parts[0].strip().lower()
+                v = parts[1].strip()
+                if curr_pool is not None:
+                    curr_pool[k] = v
+                else:
+                    if k == "device type":
+                        curr["device_type"] = v
+                    elif k == "marketing name":
+                        curr["marketing_name"] = v
+                    elif k == "name":
+                        curr["name"] = v
+        if curr and curr.get("device_type") == "GPU":
+            agents.append(curr)
+
+        devices = []
+        for idx, a in enumerate(agents):
+            name = a.get("marketing_name") or a.get("name") or f"AMD GPU {idx}"
+            vram_mb = 0.0
+            for p in a.get("pools", []):
+                seg = p.get("segment", "").upper()
+                if "GLOBAL" in seg:
+                    size_str = p.get("size", "")
+                    m = re.search(r"(\d+)", size_str)
+                    if m:
+                        vram_mb = max(vram_mb, float(m.group(1)) / 1024.0)
+            devices.append({
+                "id": f"amd-{idx}",
+                "name": name,
+                "type": "amd",
+                "vram": vram_mb
+            })
+        return devices
+    except Exception:
+        return []
+
+
 def get_gpu_telemetry():
     """Gathers real-time GPU statistics for NVIDIA and AMD."""
     nvidia_data = None
@@ -876,7 +972,78 @@ def get_gpu_telemetry():
         except (FileNotFoundError, subprocess.TimeoutExpired, json.JSONDecodeError) as e:
             print(f"[gpu] Windows AMD GPU query failed: {e}")
     else:
-        # Linux AMD detection
+        # Linux AMD detection (supports amd-smi on ROCm 6+/10+, legacy rocm-smi, and rocminfo)
+        def _amd_smi_detect():
+            try:
+                res = subprocess.run([
+                    "amd-smi", "metric", "--json"
+                ], capture_output=True, text=True, timeout=5)
+                if res.returncode != 0 or not res.stdout.strip():
+                    return None
+                raw = json.loads(res.stdout.strip())
+                gpus = raw.get("gpu_data", []) if isinstance(raw, dict) else (raw if isinstance(raw, list) else [])
+                if not gpus:
+                    return None
+                card = gpus[0]
+                gpu_idx = card.get("gpu", 0)
+
+                temp_obj = card.get("temperature", {})
+                temp_raw = temp_obj.get("edge") or temp_obj.get("hotspot") or temp_obj.get("mem")
+
+                usage_obj = card.get("usage", {})
+                util_raw = usage_obj.get("gfx_activity") or usage_obj.get("average_gfx_activity")
+
+                power_obj = card.get("power", {})
+                power_raw = power_obj.get("socket_power") or power_obj.get("average_socket_power")
+
+                mem_obj = card.get("mem_usage", {})
+                vram_used_raw = mem_obj.get("used_vram") or mem_obj.get("used_visible_vram")
+                vram_total_raw = mem_obj.get("total_vram") or mem_obj.get("total_visible_vram")
+
+                gpu_name = _cached_amd_gpu_names.get(gpu_idx)
+                if not gpu_name:
+                    try:
+                        name_res = subprocess.run([
+                            "amd-smi", "static", "--json"
+                        ], capture_output=True, text=True, timeout=5)
+                        if name_res.returncode == 0 and name_res.stdout.strip():
+                            s_raw = json.loads(name_res.stdout.strip())
+                            s_cards = s_raw.get("gpu_data", []) if isinstance(s_raw, dict) else (s_raw if isinstance(s_raw, list) else [])
+                            for sc in s_cards:
+                                sc_idx = sc.get("gpu", 0)
+                                sc_name = (
+                                    sc.get("asic", {}).get("market_name")
+                                    or sc.get("board", {}).get("product_name")
+                                )
+                                if sc_name:
+                                    _cached_amd_gpu_names[sc_idx] = sc_name
+                            gpu_name = _cached_amd_gpu_names.get(gpu_idx)
+                    except Exception:
+                        pass
+
+                if not gpu_name:
+                    roc_devs = _rocminfo_detect_devices()
+                    if roc_devs and len(roc_devs) > gpu_idx:
+                        gpu_name = roc_devs[gpu_idx]["name"]
+                        _cached_amd_gpu_names[gpu_idx] = gpu_name
+
+                if not gpu_name:
+                    gpu_name = "AMD Radeon GPU"
+
+                return {
+                    "name": gpu_name,
+                    "temp": _parse_amdsmi_val(temp_raw),
+                    "util": _parse_amdsmi_val(util_raw),
+                    "mem_used": _parse_amdsmi_val(vram_used_raw),
+                    "mem_total": _parse_amdsmi_val(vram_total_raw),
+                    "power": _parse_amdsmi_val(power_raw)
+                }
+            except (FileNotFoundError, subprocess.TimeoutExpired, json.JSONDecodeError):
+                return None
+            except Exception as e:
+                print(f"[gpu] amd-smi error: {e}")
+                return None
+
         def _rocm_smi_detect():
             try:
                 res = subprocess.run([
@@ -957,7 +1124,28 @@ def get_gpu_telemetry():
                 print(f"[gpu] rocm-smi error: {e}")
                 return None
 
-        amd_data = _rocm_smi_detect()
+        def _rocminfo_telemetry_detect():
+            try:
+                devs = _rocminfo_detect_devices()
+                if not devs:
+                    return None
+                primary = devs[0]
+                return {
+                    "name": primary.get("name", "AMD Radeon GPU"),
+                    "temp": 0.0,
+                    "util": 0.0,
+                    "mem_used": 0.0,
+                    "mem_total": float(primary.get("vram", 0.0)),
+                    "power": 0.0
+                }
+            except Exception:
+                return None
+
+        amd_data = _amd_smi_detect()
+        if amd_data is None:
+            amd_data = _rocm_smi_detect()
+        if amd_data is None:
+            amd_data = _rocminfo_telemetry_detect()
 
     return {
         "nvidia": nvidia_data,
@@ -991,53 +1179,96 @@ def get_available_devices():
     except Exception:
         pass
     
-    # Check for AMD GPUs via rocm-smi
+    # Check for AMD GPUs via amd-smi (ROCm 6+ / ROCm 10)
+    amd_found = False
     try:
         res = subprocess.run([
-            "rocm-smi",
-            "--showid",
-            "--showproductname",
-            "--json"
+            "amd-smi", "static", "--json"
         ], capture_output=True, text=True, timeout=10)
         if res.returncode == 0 and res.stdout.strip():
-            json_line = None
-            for line in res.stdout.splitlines():
-                stripped = line.strip()
-                if stripped.startswith("{"):
-                    json_line = stripped
-                    break
-            if json_line:
-                raw = json.loads(json_line)
-                card = raw.get("card0", {})
-                gpu_name = card.get("Card Series", "AMD Radeon GPU")
-                # rocm-smi doesn't provide VRAM directly, query separately
-                vram_mb = 0.0
-                try:
-                    vram_res = subprocess.run([
-                        "rocm-smi", "--showmeminfo", "vram", "--json"
-                    ], capture_output=True, text=True, timeout=10)
-                    if vram_res.returncode == 0 and vram_res.stdout.strip():
-                        for vline in vram_res.stdout.splitlines():
-                            vstripped = vline.strip()
-                            if vstripped.startswith("{"):
-                                vram_raw = json.loads(vstripped)
-                                vram_card = vram_raw.get("card0", {})
-                                vram_total = vram_card.get("VRAM Total Memory (B)", 0)
-                                vram_mb = float(vram_total) / (1024 * 1024) if vram_total else 0.0
-                                break
-                except (FileNotFoundError, subprocess.TimeoutExpired, json.JSONDecodeError):
-                    pass
-                
+            raw = json.loads(res.stdout.strip())
+            cards = raw.get("gpu_data", []) if isinstance(raw, dict) else (raw if isinstance(raw, list) else [])
+            for idx, card in enumerate(cards):
+                gpu_id = card.get("gpu", idx)
+                gpu_name = (
+                    card.get("asic", {}).get("market_name")
+                    or card.get("board", {}).get("product_name")
+                    or f"AMD GPU {gpu_id}"
+                )
+                _cached_amd_gpu_names[gpu_id] = gpu_name
+                vram_size = card.get("vram", {}).get("size")
+                vram_mb = _parse_amdsmi_val(vram_size)
                 devices.append({
-                    "id": f"amd-0",
+                    "id": f"amd-{gpu_id}",
                     "name": gpu_name,
                     "type": "amd",
                     "vram": vram_mb
                 })
+                amd_found = True
     except (FileNotFoundError, subprocess.TimeoutExpired, json.JSONDecodeError):
         pass
     except Exception:
         pass
+
+    # Check for AMD GPUs via rocm-smi
+    if not amd_found:
+        try:
+            res = subprocess.run([
+                "rocm-smi",
+                "--showid",
+                "--showproductname",
+                "--json"
+            ], capture_output=True, text=True, timeout=10)
+            if res.returncode == 0 and res.stdout.strip():
+                json_line = None
+                for line in res.stdout.splitlines():
+                    stripped = line.strip()
+                    if stripped.startswith("{"):
+                        json_line = stripped
+                        break
+                if json_line:
+                    raw = json.loads(json_line)
+                    card = raw.get("card0", {})
+                    gpu_name = card.get("Card Series", "AMD Radeon GPU")
+                    # rocm-smi doesn't provide VRAM directly, query separately
+                    vram_mb = 0.0
+                    try:
+                        vram_res = subprocess.run([
+                            "rocm-smi", "--showmeminfo", "vram", "--json"
+                        ], capture_output=True, text=True, timeout=10)
+                        if vram_res.returncode == 0 and vram_res.stdout.strip():
+                            for vline in vram_res.stdout.splitlines():
+                                vstripped = vline.strip()
+                                if vstripped.startswith("{"):
+                                    vram_raw = json.loads(vstripped)
+                                    vram_card = vram_raw.get("card0", {})
+                                    vram_total = vram_card.get("VRAM Total Memory (B)", 0)
+                                    vram_mb = float(vram_total) / (1024 * 1024) if vram_total else 0.0
+                                    break
+                    except (FileNotFoundError, subprocess.TimeoutExpired, json.JSONDecodeError):
+                        pass
+
+                    devices.append({
+                        "id": "amd-0",
+                        "name": gpu_name,
+                        "type": "amd",
+                        "vram": vram_mb
+                    })
+                    amd_found = True
+        except (FileNotFoundError, subprocess.TimeoutExpired, json.JSONDecodeError):
+            pass
+        except Exception:
+            pass
+
+    # Fallback to rocminfo if neither amd-smi nor rocm-smi yielded AMD devices
+    if not amd_found:
+        try:
+            roc_devs = _rocminfo_detect_devices()
+            if roc_devs:
+                devices.extend(roc_devs)
+                amd_found = True
+        except Exception:
+            pass
     
     # Fallback for Windows AMD detection (via PowerShell)
     if IS_WINDOWS and not devices:
@@ -1371,6 +1602,7 @@ def start_mcp_server():
         config._ensure_log_dir()
         log_path = os.path.join(config.LOG_DIR, "mcp.log")
         env = {**os.environ, "MCP_PORT": str(mcp_port)}
+        env["PYTHONPATH"] = os.pathsep.join([env.get("PYTHONPATH", "")] + sys.path)
         # Point MCP at the real HTTP port, and let it authenticate when a management key is set
         env.setdefault("MAIN_SERVER_URL", f"http://localhost:{(config._CONFIG or {}).get('serverPort', 8002)}")
         if (config._CONFIG or {}).get("managementApiKey"):

@@ -150,7 +150,48 @@ def detect_gpu():
     amd_devices = []
     if os.path.exists("/dev/kfd") or os.path.exists("/dev/dri"):
         result["drivers"]["rocm"] = True
-        if shutil.which("rocm-smi"):
+        if shutil.which("amd-smi"):
+            try:
+                out = subprocess.check_output(
+                    ["amd-smi", "static", "--json"],
+                    stderr=subprocess.DEVNULL, timeout=5)
+                data = json.loads(out.decode())
+                cards = data.get("gpu_data", []) if isinstance(data, dict) else (data if isinstance(data, list) else [])
+                for i, card in enumerate(cards):
+                    idx = card.get("gpu", i)
+                    name = (
+                        card.get("asic", {}).get("market_name")
+                        or card.get("board", {}).get("product_name")
+                        or f"AMD GPU {idx}"
+                    )
+                    vram_size = card.get("vram", {}).get("size")
+                    total_mb = 0
+                    if isinstance(vram_size, dict):
+                        val = vram_size.get("value", 0)
+                        unit = str(vram_size.get("unit", "")).upper()
+                        try:
+                            val = float(val)
+                            if unit in ("B", "BYTES"):
+                                total_mb = int(val // (1024 * 1024))
+                            elif unit in ("KB", "KIB"):
+                                total_mb = int(val // 1024)
+                            elif unit in ("GB", "GIB"):
+                                total_mb = int(val * 1024)
+                            else:
+                                total_mb = int(val)
+                        except (ValueError, TypeError):
+                            pass
+                    mem_str = f"{total_mb} MiB" if total_mb > 0 else "unknown"
+                    amd_devices.append({
+                        "name": name,
+                        "backend": "ROCm",
+                        "index": idx,
+                        "memory": mem_str,
+                    })
+            except Exception:
+                pass
+
+        if not amd_devices and shutil.which("rocm-smi"):
             try:
                 out = subprocess.check_output(
                     ["rocm-smi", "--showproductname", "--json"],
@@ -202,6 +243,63 @@ def detect_gpu():
                         "name": name,
                         "backend": "ROCm",
                         "index": i,
+                        "memory": mem_str,
+                    })
+            except Exception:
+                pass
+
+        if not amd_devices and shutil.which("rocminfo"):
+            try:
+                out = subprocess.check_output(
+                    ["rocminfo"], stderr=subprocess.DEVNULL, timeout=5).decode()
+                agents = []
+                curr = None
+                curr_pool = None
+                for line in out.splitlines():
+                    line_s = line.strip()
+                    if line_s.startswith("Agent ") and not line_s.startswith("Agent Type"):
+                        if curr and curr.get("device_type") == "GPU":
+                            agents.append(curr)
+                        curr = {"device_type": None, "name": None, "marketing_name": None, "pools": []}
+                        curr_pool = None
+                        continue
+                    if curr is None:
+                        continue
+                    if line_s.startswith("Pool "):
+                        curr_pool = {}
+                        curr["pools"].append(curr_pool)
+                        continue
+                    if ":" in line_s:
+                        parts = line_s.split(":", 1)
+                        k = parts[0].strip().lower()
+                        v = parts[1].strip()
+                        if curr_pool is not None:
+                            curr_pool[k] = v
+                        else:
+                            if k == "device type":
+                                curr["device_type"] = v
+                            elif k == "marketing name":
+                                curr["marketing_name"] = v
+                            elif k == "name":
+                                curr["name"] = v
+                if curr and curr.get("device_type") == "GPU":
+                    agents.append(curr)
+
+                for idx, a in enumerate(agents):
+                    name = a.get("marketing_name") or a.get("name") or f"AMD GPU {idx}"
+                    vram_mb = 0
+                    for p in a.get("pools", []):
+                        seg = p.get("segment", "").upper()
+                        if "GLOBAL" in seg:
+                            size_str = p.get("size", "")
+                            m = re.search(r"(\d+)", size_str)
+                            if m:
+                                vram_mb = max(vram_mb, int(m.group(1)) // 1024)
+                    mem_str = f"{vram_mb} MiB" if vram_mb > 0 else "unknown"
+                    amd_devices.append({
+                        "name": name,
+                        "backend": "ROCm",
+                        "index": idx,
                         "memory": mem_str,
                     })
             except Exception:

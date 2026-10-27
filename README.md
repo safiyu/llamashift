@@ -207,7 +207,7 @@ sudo bash install_service.sh     # Creates systemd service
 | `idleReapDedicated` | bool | No | Let the idle reaper also unload `dedicated` models (default: `false`) |
 | `drainTimeoutSeconds` | int | No | Seconds a model swap waits for in-flight gateway requests before stopping the old model (default: `60`) |
 | `strictVram` | bool | No | Refuse a start when the VRAM estimate does not fit (default: `false`, warnings only) |
-| `managementApiKey` | string | No | If set, `/api/*` requires `Authorization: Bearer <key>` or `X-API-Key` (or a valid PIN session) |
+| `managementApiKey` | string | No | If set, `/api/*` requires `Authorization: Bearer <key>` or `X-API-Key` |
 | `wsPort` / `mcpPort` | int | No | WebSocket telemetry port (default `28002`) and MCP server port (default `28003`); the `WS_PORT` and `MCP_PORT` env vars override them |
 | `autoSpawnEnabled` | bool | No | Reserved: gateway on-demand auto-start toggle |
 | `openAiApiKey` | string | No | If set, the `/v1/*` gateway requires `Authorization: Bearer <key>` (see [Unified OpenAI Gateway](#unified-openai-gateway)) |
@@ -236,7 +236,7 @@ If MCP cannot start (for example its port is taken) the server logs a clear erro
 
 ### Securing the management API
 
-Set `managementApiKey` to require a key on every `/api/*` route except `/api/health`, `/api/pin` and `/api/pin/status`. Send it as `Authorization: Bearer <key>` or `X-API-Key: <key>`. A valid `X-Pin-Session` (from the PIN login) is also accepted, and the dashboard sends it automatically, so set a PIN to keep using the dashboard. The spawned MCP server uses the key as its `MCP_AUTH_TOKEN` unless you set that yourself. With no key set, behavior is unchanged.
+Set `managementApiKey` to require a key on every `/api/*` route except `/api/health`. Send it as `Authorization: Bearer <key>` or `X-API-Key: <key>`. The spawned MCP server uses the key as its `MCP_AUTH_TOKEN` unless you set that yourself. With no key set, behavior is unchanged.
 
 ### Model Entry
 
@@ -394,9 +394,8 @@ The gateway works on top of whichever port model you choose above — it does **
 | **GET** | `/api/logs?model=ID&lines=N` | Last N log lines for a model |
 | **GET** | `/api/files` | List model files (`.gguf` / `.bin` / `.safetensors`) in `dataDir` |
 | **POST** | `/api/restart` | Restart the server (cross-platform) |
-| **GET** | `/api/pin` | PIN status |
-| **POST** | `/api/pin` | Create / verify PIN |
-| **POST** | `/api/admin/reset-pin` | Reset the admin PIN |
+| **GET** | `/api/config/raw` | Get raw `config.json` text content |
+| **POST** | `/api/config/raw` | Save raw JSON, validate schema & reload |
 
 ### Models
 
@@ -406,7 +405,7 @@ The gateway works on top of whichever port model you choose above — it does **
 | **POST** | `/api/models` | Create a model |
 | **PATCH** | `/api/models` | Update runtime parameters (`{model, updates}`) |
 | **PUT** | `/api/models/{modelId}` | Replace a model's config |
-| **DELETE** | `/api/models?model=ID` | Delete a model |
+| **DELETE** | `/api/models?model=ID` | Delete a model (`&delete_file=true`, `&force=true`) |
 | **GET** | `/api/models/export` | Export model configs |
 | **GET** | `/api/models/import` | Import model configs |
 | **POST** | `/api/start` | Start a model (`{model, force?}`); response includes `warnings`, `409` on a strict VRAM refusal |
@@ -608,7 +607,10 @@ cmake --build . --config Release
 
 **Fix (AMD ROCm):**
 ```bash
-# Check ROCm
+# Check ROCm devices and metrics (ROCm 6.x / ROCm 10+)
+amd-smi static
+amd-smi metric
+# or check via rocminfo
 rocminfo
 
 # Rebuild llama.cpp with ROCm
@@ -679,46 +681,23 @@ taskkill /PID <PID> /F
 
 | Feature | Description |
 |---------|-------------|
-| **PIN Security System** | 6-digit PIN required on first login, session-based validity (24 hours) |
-| **Reset PIN** | Admin-only PIN reset via web UI or CLI |
-| **Security Logging** | All PIN operations logged with timestamps and IP addresses |
+| **Config Editor** | In-browser JSON editor for `config.json` with live syntax validation and instant reload |
+| **Model Management** | Dynamic model addition, configuration editing, and deletion with optional disk cleanup |
+| **Activity Telemetry** | Real-time GPU and process monitoring |
 
-### PIN Security
+### Config Editor
 
-LlamaShift includes a built-in PIN security system to protect access to the web interface:
+LlamaShift includes a built-in configuration editor to manage `config.json` directly from the web interface:
 
-- **6-digit PIN**: Create a memorable 6-digit PIN on first login
-- **Session-based validity**: PIN is cached for 24 hours for convenience
-- **Server-side hashing**: PINs are securely hashed with salt
-- **Security logging**: All PIN operations (creation, verification, reset) are logged
+- **JSON Validation**: Real-time syntax validation with line/column error detection
+- **Auto-Formatting**: One-click format button indenting with 4 spaces
+- **Atomic Persistence**: Backs up current config to `config.json.bak` and reloads immediately without server restart
 
-### Resetting Your PIN
+### Model Removal
 
-If you forget your PIN or need to reset it, you have two options:
-
-#### Option 1: Web UI (Admin Access Required)
-
-1. Click the **Reset PIN** button (rotate icon) in the header
-2. Enter a new 6-digit PIN and confirm
-3. Click "Reset PIN"
-4. You'll be prompted to log in with your new PIN
-
-#### Option 2: Command Line Interface
-
-```bash
-# Linux/macOS
-python main.py reset-pin <new_pin>
-
-# Windows
-python main.py reset-pin <new_pin>
-```
-
-Example:
-```bash
-python main.py reset-pin 123456
-```
-
-> **Note**: The CLI method requires direct server access. The web UI method requires admin privileges.
+Models can be removed directly from model cards or the configuration edit modal:
+- Stop active instances cleanly on removal
+- Option to delete underlying `.gguf` weight files from disk to reclaim storage space
 
 ---
 

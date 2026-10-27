@@ -344,7 +344,7 @@ def ensure_model_running(model_id, model_cfg, timeout=None):
                              "It may be OOM or still loading weights.")
 
                 touch_model_activity(model_id, target_port)
-                print(f"[proxy] Model {model_id} is healthy on port {target_port}")
+                print(f"[proxy] Model {model_id} is healthy on port {target_port} (PID {proc.pid})")
             except ProxyError as e:
                 _spawn_errors[model_id] = e.message
                 raise

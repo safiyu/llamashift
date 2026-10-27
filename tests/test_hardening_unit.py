@@ -181,7 +181,7 @@ def test_default_ports_and_env_overrides(monkeypatch):
 
 def test_mcp_server_default_port_is_28003():
     env = {k: v for k, v in os.environ.items() if k != "MCP_PORT"}
-    env["PYTHONPATH"] = ROOT
+    env["PYTHONPATH"] = os.pathsep.join([ROOT] + sys.path)
     res = subprocess.run([sys.executable, "-c", "import mcp_server; print(mcp_server.MCP_PORT)"],
                          env=env, capture_output=True, text=True, timeout=60)
     assert res.stdout.strip().splitlines()[-1] == "28003", res.stderr
@@ -538,22 +538,9 @@ def test_auth_accepts_bearer_and_x_api_key_and_rejects_wrong_key():
     assert not auth("/api/status", {"X-API-Key": "sekre"})[0]
 
 
-def test_auth_exempts_health_pin_and_non_api_paths():
-    for path in ("/api/health", "/api/pin", "/api/pin/status", "/", "/index.js", "/v1/models"):
+def test_auth_exempts_health_and_non_api_paths():
+    for path in ("/api/health", "/", "/index.js", "/v1/models"):
         assert auth(path)[0], path
-
-
-def test_auth_accepts_a_valid_pin_session_and_rejects_expired_or_unknown():
-    import security
-    security._PIN_SESSIONS["live"] = {"created_at": time.time()}
-    security._PIN_SESSIONS["stale"] = {"created_at": time.time() - security.PIN_SESSION_TIMEOUT - 5}
-    try:
-        assert auth("/api/status", {"X-Pin-Session": "live"})[0]
-        assert not auth("/api/status", {"X-Pin-Session": "stale"})[0]
-        assert not auth("/api/status", {"X-Pin-Session": "unknown"})[0]
-    finally:
-        security._PIN_SESSIONS.pop("live", None)
-        security._PIN_SESSIONS.pop("stale", None)
 
 
 # ── 6d / 6f: active and status ───────────────────────────────────────────
@@ -752,19 +739,32 @@ def test_every_handler_called_in_api_py_is_defined():
     assert sorted(c for c in called if c not in defined) == []
 
 
-def test_do_post_pin_verify_success(monkeypatch):
-    import security
-    monkeypatch.setattr(security, "_is_rate_limited", lambda ip: False)
-    monkeypatch.setattr(security, "_is_account_locked", lambda ip: False)
-    salt = "testsalt123"
-    pin = "123456"
-    pin_hash = security._hash_pin(pin, salt)
-    monkeypatch.setitem(config._CONFIG, "pinHash", pin_hash)
-    monkeypatch.setitem(config._CONFIG, "pinSalt", salt)
+def test_do_get_config_raw(tmp_path, monkeypatch):
+    cfg_file = tmp_path / "config.json"
+    cfg_file.write_text('{"mode": "single_port", "models": {}}')
+    monkeypatch.setattr("api.CONFIG_FILE", str(cfg_file))
 
-    payload = json.dumps({"action": "verify", "pin": pin}).encode("utf-8")
+    h = H(command="GET")
+    h.path = "/api/config/raw"
+    h.do_GET()
+
+    assert len(h.sent) == 1
+    code, resp = h.sent[0]
+    assert code == 200
+    assert resp["success"] is True
+    assert '"single_port"' in resp["content"]
+
+
+def test_do_post_config_raw_valid(tmp_path, monkeypatch):
+    cfg_file = tmp_path / "config.json"
+    cfg_file.write_text('{"mode": "single_port", "models": {}}')
+    monkeypatch.setattr("api.CONFIG_FILE", str(cfg_file))
+    monkeypatch.setattr(config, "reload_config", lambda: None)
+
+    new_cfg = {"mode": "multi_port", "models": {"m1": {"id": "m1"}}}
+    payload = json.dumps({"content": json.dumps(new_cfg, indent=4)}).encode("utf-8")
     h = H(headers={"Content-Length": str(len(payload))}, command="POST")
-    h.path = "/api/pin"
+    h.path = "/api/config/raw"
     h.rfile = io.BytesIO(payload)
     h.do_POST()
 
@@ -772,70 +772,101 @@ def test_do_post_pin_verify_success(monkeypatch):
     code, resp = h.sent[0]
     assert code == 200
     assert resp["success"] is True
-    assert resp["sessionValid"] is True
-    assert "sessionToken" in resp
+    assert json.loads(cfg_file.read_text())["mode"] == "multi_port"
 
 
-def test_do_post_pin_verify_invalid(monkeypatch):
-    import security
-    monkeypatch.setattr(security, "_is_rate_limited", lambda ip: False)
-    monkeypatch.setattr(security, "_is_account_locked", lambda ip: False)
-    salt = "testsalt123"
-    pin_hash = security._hash_pin("123456", salt)
-    monkeypatch.setitem(config._CONFIG, "pinHash", pin_hash)
-    monkeypatch.setitem(config._CONFIG, "pinSalt", salt)
+def test_do_post_config_raw_invalid_syntax(tmp_path, monkeypatch):
+    cfg_file = tmp_path / "config.json"
+    cfg_file.write_text('{"mode": "single_port", "models": {}}')
+    monkeypatch.setattr("api.CONFIG_FILE", str(cfg_file))
 
-    payload = json.dumps({"action": "verify", "pin": "000000"}).encode("utf-8")
+    payload = json.dumps({"content": '{"mode": "single_port", invalid json}'}).encode("utf-8")
     h = H(headers={"Content-Length": str(len(payload))}, command="POST")
-    h.path = "/api/pin"
+    h.path = "/api/config/raw"
     h.rfile = io.BytesIO(payload)
     h.do_POST()
 
     assert len(h.sent) == 1
     code, resp = h.sent[0]
-    assert code == 401
-    assert "Invalid PIN" in resp["error"]
+    assert code == 400
+    assert "JSON syntax error" in resp["error"]
 
 
-def test_do_post_pin_change(monkeypatch):
-    import security
-    monkeypatch.setattr(security, "_is_rate_limited", lambda ip: False)
-    monkeypatch.setattr(security, "_is_account_locked", lambda ip: False)
+def test_do_post_config_raw_invalid_schema(tmp_path, monkeypatch):
+    cfg_file = tmp_path / "config.json"
+    cfg_file.write_text('{"mode": "single_port", "models": {}}')
+    monkeypatch.setattr("api.CONFIG_FILE", str(cfg_file))
+
+    payload = json.dumps({"content": '["not an object"]'}).encode("utf-8")
+    h = H(headers={"Content-Length": str(len(payload))}, command="POST")
+    h.path = "/api/config/raw"
+    h.rfile = io.BytesIO(payload)
+    h.do_POST()
+
+    assert len(h.sent) == 1
+    code, resp = h.sent[0]
+    assert code == 400
+    assert "JSON object" in resp["error"]
+
+
+def test_do_delete_model_not_running(models, monkeypatch):
+    models({"m1": model_cfg("m1", 19001)})
     monkeypatch.setattr(config, "save_config", lambda cfg: None)
-    old_pin = "123456"
-    new_pin = "654321"
-    salt = "testsalt123"
-    pin_hash = security._hash_pin(old_pin, salt)
-    monkeypatch.setitem(config._CONFIG, "pinHash", pin_hash)
-    monkeypatch.setitem(config._CONFIG, "pinSalt", salt)
+    monkeypatch.setattr(process, "get_running_servers", lambda: {})
 
-    payload = json.dumps({"action": "change", "currentPin": old_pin, "newPin": new_pin}).encode("utf-8")
-    h = H(headers={"Content-Length": str(len(payload))}, command="POST")
-    h.path = "/api/pin"
-    h.rfile = io.BytesIO(payload)
-    h.do_POST()
+    h = H(command="DELETE")
+    h.path = "/api/models?model=m1"
+    h.do_DELETE()
 
     assert len(h.sent) == 1
     code, resp = h.sent[0]
     assert code == 200
     assert resp["success"] is True
-    # Verify new hash matches
-    new_hash = security._hash_pin(new_pin, config._CONFIG["pinSalt"])
-    assert config._CONFIG["pinHash"] == new_hash
+    assert "m1" not in config._CONFIG["models"]
 
 
-def test_do_post_admin_reset_pin(monkeypatch):
-    monkeypatch.setattr("main.reset_admin_pin", lambda pin: (True, "PIN reset successfully"))
-    payload = json.dumps({"newPin": "123456"}).encode("utf-8")
-    h = H(headers={"Content-Length": str(len(payload))}, command="POST")
-    h.path = "/api/admin/reset-pin"
-    h.rfile = io.BytesIO(payload)
-    h.do_POST()
+def test_do_delete_model_force_running(models, monkeypatch):
+    models({"m1": model_cfg("m1", 19001)}, mode="multi_port")
+    monkeypatch.setattr(config, "save_config", lambda cfg: None)
+    monkeypatch.setattr(process, "get_running_servers", lambda: {19001: {"pid": 9999}})
+    killed = []
+    monkeypatch.setattr(process, "kill_process", lambda pid: killed.append(pid) or True)
+
+    # Without force -> 409
+    h1 = H(command="DELETE")
+    h1.path = "/api/models?model=m1"
+    h1.do_DELETE()
+    assert len(h1.sent) == 1
+    assert h1.sent[0][0] == 409
+
+    # With force -> 200 and process killed
+    h2 = H(command="DELETE")
+    h2.path = "/api/models?model=m1&force=true"
+    h2.do_DELETE()
+    assert len(h2.sent) == 1
+    assert h2.sent[0][0] == 200
+    assert 9999 in killed
+    assert "m1" not in config._CONFIG["models"]
+
+
+def test_do_delete_model_with_file(models, tmp_path, monkeypatch):
+    dummy_weight = tmp_path / "m1.gguf"
+    dummy_weight.write_bytes(b"dummy gguf content")
+
+    models({"m1": model_cfg("m1", 19001, filename=str(dummy_weight))})
+    monkeypatch.setattr(config, "save_config", lambda cfg: None)
+    monkeypatch.setattr(process, "get_running_servers", lambda: {})
+
+    h = H(command="DELETE")
+    h.path = "/api/models?model=m1&delete_file=true"
+    h.do_DELETE()
 
     assert len(h.sent) == 1
     code, resp = h.sent[0]
     assert code == 200
     assert resp["success"] is True
+    assert resp["file_deleted"] is True
+    assert not dummy_weight.exists()
 
 
 def test_do_post_models_import(models, monkeypatch):
@@ -937,5 +968,91 @@ def test_is_model_processing_and_reaper_protection(monkeypatch, models):
     assert process.reap_idle_models(60) == []
     assert killed == []
     assert time.time() - process._model_last_activity["mod1"] < 5
+
+
+def test_amd_smi_telemetry_and_devices_detection(monkeypatch):
+    import subprocess
+    fake_metric = json.dumps({
+        "gpu_data": [{
+            "gpu": 0,
+            "usage": {"gfx_activity": {"value": 15, "unit": "%"}},
+            "temperature": {"edge": {"value": 52, "unit": "C"}},
+            "power": {"socket_power": {"value": 85, "unit": "W"}},
+            "mem_usage": {
+                "used_vram": {"value": 4096, "unit": "MB"},
+                "total_vram": {"value": 32624, "unit": "MB"}
+            }
+        }]
+    })
+    fake_static = json.dumps({
+        "gpu_data": [{
+            "gpu": 0,
+            "asic": {"market_name": "AMD Radeon AI PRO R9700"},
+            "vram": {"size": {"value": 32624, "unit": "MB"}}
+        }]
+    })
+
+    def fake_run(cmd, *args, **kwargs):
+        if "amd-smi" in cmd and "metric" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, stdout=fake_metric, stderr="")
+        if "amd-smi" in cmd and "static" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, stdout=fake_static, stderr="")
+        if "nvidia-smi" in cmd:
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="not found")
+        raise FileNotFoundError(cmd[0])
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    process._cached_amd_gpu_names.clear()
+
+    tele = process.get_gpu_telemetry()
+    assert tele["amd"] is not None
+    assert tele["amd"]["name"] == "AMD Radeon AI PRO R9700"
+    assert tele["amd"]["temp"] == 52.0
+    assert tele["amd"]["util"] == 15.0
+    assert tele["amd"]["power"] == 85.0
+    assert tele["amd"]["mem_used"] == 4096.0
+    assert tele["amd"]["mem_total"] == 32624.0
+
+    devices = process.get_available_devices()
+    amd_devs = [d for d in devices if d["type"] == "amd"]
+    assert len(amd_devs) == 1
+    assert amd_devs[0]["name"] == "AMD Radeon AI PRO R9700"
+    assert amd_devs[0]["vram"] == 32624.0
+
+
+def test_rocminfo_fallback_detection(monkeypatch):
+    import subprocess
+    fake_rocminfo_out = """
+Agent 1
+  Name: Intel Core Ultra
+  Device Type: CPU
+Agent 2
+  Name: gfx1201
+  Marketing Name: AMD Radeon AI PRO R9700
+  Device Type: GPU
+  Pool Info:
+    Pool 1
+      Segment: GLOBAL; FLAGS: COARSE GRAINED
+      Size: 33406976 (0x1fdc000) KB
+"""
+    def fake_run(cmd, *args, **kwargs):
+        if cmd[0] == "rocminfo":
+            return subprocess.CompletedProcess(cmd, 0, stdout=fake_rocminfo_out, stderr="")
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="failed")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    process._cached_amd_gpu_names.clear()
+
+    devices = process.get_available_devices()
+    amd_devs = [d for d in devices if d["type"] == "amd"]
+    assert len(amd_devs) == 1
+    assert amd_devs[0]["name"] == "AMD Radeon AI PRO R9700"
+    assert amd_devs[0]["vram"] == 32624.0
+
+    tele = process.get_gpu_telemetry()
+    assert tele["amd"] is not None
+    assert tele["amd"]["name"] == "AMD Radeon AI PRO R9700"
+    assert tele["amd"]["mem_total"] == 32624.0
+
 
 

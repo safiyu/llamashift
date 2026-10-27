@@ -23,7 +23,7 @@ from version import __version__, API_VERSION
 
 from config import (
     DEFAULT_RUNTIME_PARAMS, HAS_SYSTEMD, IS_DOCKER, IS_WINDOWS,
-    RUNTIME_ENV, STATIC_DIR,
+    RUNTIME_ENV, STATIC_DIR, CONFIG_FILE,
 )
 
 # ─── Global state ──────────────────────────────────────────────────────────
@@ -81,11 +81,11 @@ class SwitcherAPIHandler(http.server.BaseHTTPRequestHandler):
         self.send_response(200)
         self.end_headers()
 
-    # Routes that stay open when managementApiKey is set: liveness and the PIN login flow.
-    AUTH_EXEMPT_PATHS = ("/api/health", "/api/version", "/api/pin", "/api/pin/status")
+    # Routes that stay open when managementApiKey is set: liveness and version.
+    AUTH_EXEMPT_PATHS = ("/api/health", "/api/version")
 
     def _management_auth_ok(self, path):
-        """Gate /api/* behind the optional managementApiKey (Bearer, X-API-Key or a valid PIN session)."""
+        """Gate /api/* behind the optional managementApiKey (Bearer or X-API-Key)."""
         from config import _CONFIG
         if not path.startswith("/api/") or path in self.AUTH_EXEMPT_PATHS:
             return True
@@ -100,13 +100,7 @@ class SwitcherAPIHandler(http.server.BaseHTTPRequestHandler):
         if presented and hmac.compare_digest(presented.encode("utf-8"), str(key).encode("utf-8")):
             return True
 
-        from security import _PIN_SESSIONS, PIN_SESSION_TIMEOUT
-        token = self.headers.get("X-Pin-Session")
-        session = _PIN_SESSIONS.get(token) if token else None
-        if session and time.time() - session["created_at"] < PIN_SESSION_TIMEOUT:
-            return True
-
-        body = json.dumps({"error": "Unauthorized: a valid management API key or PIN session is required"}).encode("utf-8")
+        body = json.dumps({"error": "Unauthorized: a valid management API key is required"}).encode("utf-8")
         self.send_response(401)
         self.send_header("Content-Type", "application/json")
         self.send_header("WWW-Authenticate", "Bearer")
@@ -184,14 +178,14 @@ class SwitcherAPIHandler(http.server.BaseHTTPRequestHandler):
             self.handle_api_gpu()
         elif path == "/api/config":
             self.handle_api_config_get()
+        elif path == "/api/config/raw":
+            self.handle_api_config_raw_get()
         elif path == "/api/logs":
             self.handle_api_logs(query)
         elif path == "/api/models/export":
             self.handle_api_models_export()
         elif path == "/api/models":
             self.handle_api_models_get()
-        elif path == "/api/pin" or path == "/api/pin/status":
-            self.handle_api_pin()
         elif path == "/api/devices":
             self.handle_api_devices()
         elif path == "/api/mcp":
@@ -216,7 +210,23 @@ class SwitcherAPIHandler(http.server.BaseHTTPRequestHandler):
         if not self._management_auth_ok(path):
             return
 
-        if path.startswith("/api/models/"):
+        if path == "/api/config/raw":
+            content_length = int(self.headers.get('Content-Length', 0))
+            body = self.rfile.read(content_length).decode('utf-8')
+            try:
+                data = json.loads(body) if body else {}
+            except json.JSONDecodeError as e:
+                self.send_error_response(
+                    400,
+                    f"JSON syntax error at line {e.lineno}, column {e.colno}: {e.msg}",
+                    extra={"line": e.lineno, "column": e.colno}
+                )
+                return
+            except ValueError:
+                self.send_error_response(400, "Invalid JSON body")
+                return
+            self.handle_api_config_raw_post(data)
+        elif path.startswith("/api/models/"):
             model_id = path[len("/api/models/"):]
             if model_id:
                 content_length = int(self.headers.get('Content-Length', 0))
@@ -257,7 +267,9 @@ class SwitcherAPIHandler(http.server.BaseHTTPRequestHandler):
         if path == "/api/models":
             query = urllib.parse.parse_qs(parsed_url.query)
             model_id = query.get("model", [None])[0]
-            self.handle_api_model_delete(model_id)
+            delete_file = query.get("delete_file", ["false"])[0].lower() in ("true", "1", "yes")
+            force = query.get("force", ["false"])[0].lower() in ("true", "1", "yes")
+            self.handle_api_model_delete(model_id, delete_file=delete_file, force=force)
         else:
             self.send_error_response(404, "Endpoint not found")
 
@@ -275,8 +287,8 @@ class SwitcherAPIHandler(http.server.BaseHTTPRequestHandler):
             return
 
         if path in ["/api/start", "/api/stop", "/api/stop_all", "/api/start_all",
-                    "/api/config", "/api/mcp", "/api/restart", "/api/pin",
-                    "/api/admin/reset-pin", "/api/models", "/api/models/import"]:
+                    "/api/config", "/api/config/raw", "/api/mcp", "/api/restart",
+                    "/api/models", "/api/models/import"]:
             content_length = int(self.headers.get('Content-Length', 0))
             body = self.rfile.read(content_length).decode('utf-8')
 
@@ -284,6 +296,16 @@ class SwitcherAPIHandler(http.server.BaseHTTPRequestHandler):
             if body:
                 try:
                     data = json.loads(body)
+                except json.JSONDecodeError as e:
+                    if path == "/api/config/raw":
+                        self.send_error_response(
+                            400,
+                            f"JSON syntax error at line {e.lineno}, column {e.colno}: {e.msg}",
+                            extra={"line": e.lineno, "column": e.colno}
+                        )
+                        return
+                    self.send_error_response(400, "Invalid JSON body")
+                    return
                 except ValueError:
                     self.send_error_response(400, "Invalid JSON body")
                     return
@@ -294,11 +316,10 @@ class SwitcherAPIHandler(http.server.BaseHTTPRequestHandler):
                 "/api/stop_all": lambda d: self.handle_api_stop_all(),
                 "/api/start_all": lambda d: self.handle_api_start_all(d),
                 "/api/config": lambda d: self.handle_api_config_post(d),
+                "/api/config/raw": lambda d: self.handle_api_config_raw_post(d),
                 "/api/mcp": lambda d: self.handle_api_mcp_control(d),
                 "/api/restart": lambda d: self.handle_api_restart(),
-                "/api/pin": lambda d: self.handle_api_pin(d),
                 "/api/models": lambda d: self.handle_api_models_post(d),
-                "/api/admin/reset-pin": lambda d: self.handle_api_admin_reset_pin(d),
                 "/api/models/import": lambda d: self.handle_api_models_import_post(d),
             }
             handler = handler_map.get(path)
@@ -668,6 +689,91 @@ class SwitcherAPIHandler(http.server.BaseHTTPRequestHandler):
                 "mode": new_mode,
                 "message": f"Mode switched from {old_mode} to {new_mode}",
             })
+
+    def handle_api_config_raw_get(self):
+        config_path = os.path.abspath(CONFIG_FILE)
+        if not os.path.exists(config_path):
+            self.send_error_response(404, f"Configuration file {CONFIG_FILE} not found")
+            return
+        try:
+            with open(config_path, "r", encoding="utf-8") as f:
+                content = f.read()
+            self.send_json_response({"success": True, "content": content})
+        except Exception as e:
+            self.send_error_response(500, f"Failed to read config file: {str(e)}")
+
+    def handle_api_config_raw_post(self, data):
+        import shutil
+        from config import reload_config
+
+        raw_content = None
+        parsed_config = None
+
+        if isinstance(data, dict) and "content" in data and isinstance(data["content"], str):
+            raw_content = data["content"]
+            try:
+                parsed_config = json.loads(raw_content)
+            except json.JSONDecodeError as e:
+                self.send_error_response(
+                    400,
+                    f"JSON syntax error at line {e.lineno}, column {e.colno}: {e.msg}",
+                    extra={"line": e.lineno, "column": e.colno}
+                )
+                return
+        elif isinstance(data, dict):
+            parsed_config = data
+            raw_content = json.dumps(data, indent=4)
+        elif isinstance(data, str):
+            raw_content = data
+            try:
+                parsed_config = json.loads(raw_content)
+            except json.JSONDecodeError as e:
+                self.send_error_response(
+                    400,
+                    f"JSON syntax error at line {e.lineno}, column {e.colno}: {e.msg}",
+                    extra={"line": e.lineno, "column": e.colno}
+                )
+                return
+        else:
+            self.send_error_response(400, "Invalid payload. Expected JSON object or {'content': '...'}")
+            return
+
+        if not isinstance(parsed_config, dict):
+            self.send_error_response(400, "Configuration root must be a JSON object")
+            return
+        if "models" in parsed_config and not isinstance(parsed_config["models"], dict):
+            self.send_error_response(400, "Configuration 'models' field must be an object")
+            return
+
+        config_path = os.path.abspath(CONFIG_FILE)
+        config_bak = config_path + ".bak"
+        config_tmp = config_path + ".tmp"
+
+        try:
+            if os.path.exists(config_path):
+                shutil.copy2(config_path, config_bak)
+
+            with open(config_tmp, "w", encoding="utf-8") as f:
+                f.write(raw_content)
+                if not raw_content.endswith("\n"):
+                    f.write("\n")
+                f.flush()
+                os.fsync(f.fileno())
+
+            os.replace(config_tmp, config_path)
+            reload_config()
+
+            self.send_json_response({
+                "success": True,
+                "message": "Configuration saved and applied successfully"
+            })
+        except Exception as e:
+            if os.path.exists(config_tmp):
+                try:
+                    os.remove(config_tmp)
+                except OSError:
+                    pass
+            self.send_error_response(500, f"Failed to save configuration: {str(e)}")
 
     def handle_api_active(self):
         """GET /api/active - return only currently running models with their endpoints.
@@ -1494,12 +1600,15 @@ class SwitcherAPIHandler(http.server.BaseHTTPRequestHandler):
             "message": f"Model '{model_id}' created successfully",
         })
 
-    def handle_api_model_delete(self, model_id):
-        from config import MODELS, _CONFIG, save_config, _models_lock, invalidate_models_cache
+    def handle_api_model_delete(self, model_id, delete_file=False, force=False):
+        from config import (
+            MODELS, _CONFIG, save_config, _models_lock, invalidate_models_cache,
+            get_global_mode,
+        )
         from process import (
             _model_processes, _proc_lock, _log_handles, _log_lock,
             get_running_servers, _cleanup_stale_tracked_processes,
-            is_llama_server, get_global_mode,
+            is_llama_server, kill_process,
         )
 
         if not model_id or model_id not in MODELS:
@@ -1507,27 +1616,79 @@ class SwitcherAPIHandler(http.server.BaseHTTPRequestHandler):
                                      f"Invalid or missing model id: {model_id}")
             return
 
-        running = get_running_servers()
+        running = self._get_running_servers()
         mode = get_global_mode()
+        target_model = MODELS[model_id]
+        target_port = target_model.get("port")
 
-        target_port = MODELS[model_id].get("port")
-        if mode == "multi_port" and target_port and target_port in running:
-            self.send_error_response(
-                409, f"Model '{model_id}' is currently running. "
-                     f"Please stop it first.")
-            return
-        elif mode == "single_port":
+        is_running = False
+        pid_to_stop = None
+
+        if mode == "multi_port":
+            if target_port and target_port in running:
+                is_running = True
+                pid_to_stop = running[target_port]["pid"]
+        else:
             _cleanup_stale_tracked_processes()
             with _proc_lock:
                 for mid, proc in list(_model_processes.items()):
                     if mid == model_id and is_llama_server(proc.pid):
-                        self.send_error_response(
-                            409, f"Model '{model_id}' is currently running. "
-                                 f"Please stop it first.")
-                        return
+                        is_running = True
+                        pid_to_stop = proc.pid
+                        break
+            if not is_running:
+                if target_model.get("dedicated"):
+                    if target_port and target_port in running:
+                        is_running = True
+                        pid_to_stop = running[target_port]["pid"]
+                else:
+                    master_port = _CONFIG.get("masterPort", 9000)
+                    with _proc_lock:
+                        if model_id in _model_processes:
+                            is_running = True
+                            pid_to_stop = _model_processes[model_id].pid
+                    if not is_running and master_port in running:
+                        active_info = running[master_port]
+                        with _proc_lock:
+                            for mid, proc in list(_model_processes.items()):
+                                if proc.pid == active_info.get("pid") and mid == model_id:
+                                    is_running = True
+                                    pid_to_stop = proc.pid
+
+        if is_running:
+            if not force:
+                self.send_error_response(
+                    409, f"Model '{model_id}' is currently running. "
+                         f"Please stop it first.")
+                return
+            else:
+                if pid_to_stop:
+                    kill_process(pid_to_stop)
+                from process import clear_model_activity
+                clear_model_activity(model_id)
+
+        # Handle optional weight file deletion
+        file_deleted = False
+        filename = target_model.get("filename")
+        if delete_file and filename:
+            data_dir = _CONFIG.get("dataDir", "~/models")
+            if os.path.isabs(filename):
+                target_path = filename
+            else:
+                target_path = os.path.join(os.path.expanduser(data_dir), filename)
+
+            if os.path.isfile(target_path):
+                try:
+                    file_size = os.path.getsize(target_path)
+                    os.unlink(target_path)
+                    file_deleted = True
+                    print(f"[delete] Removed model file {target_path} ({_human_size(file_size)} reclaimed)")
+                except Exception as e:
+                    print(f"[delete] Failed to delete file {target_path}: {e}")
 
         with _models_lock:
-            _CONFIG["models"].pop(model_id, None)
+            if "models" in _CONFIG:
+                _CONFIG["models"].pop(model_id, None)
             invalidate_models_cache()
         save_config(_CONFIG)
 
@@ -1547,224 +1708,9 @@ class SwitcherAPIHandler(http.server.BaseHTTPRequestHandler):
         self.send_json_response({
             "success": True,
             "model": model_id,
+            "file_deleted": file_deleted,
             "message": f"Model '{model_id}' deleted successfully",
         })
-
-    # ─── PIN handlers ────────────────────────────────────────────────────
-
-    def handle_api_pin(self, data=None):
-        from security import (
-            _is_rate_limited, _is_account_locked, _record_failed_attempt,
-            _hash_pin, _PIN_SESSIONS, PIN_SESSION_TIMEOUT, _pin_failed_attempts,
-        )
-
-        client_ip = self.client_address[0]
-
-        if self.command == 'GET':
-            from config import _CONFIG
-            pin_hash = _CONFIG.get("pinHash")
-            if not pin_hash:
-                self.send_json_response({
-                    "success": True, "pinSet": False,
-                    "message": "No PIN is currently set",
-                })
-                return
-
-            session_token = self.headers.get("X-Pin-Session")
-            session_valid = False
-            if session_token and session_token in _PIN_SESSIONS:
-                session_data = _PIN_SESSIONS[session_token]
-                if (time.time() - session_data["created_at"]
-                        < PIN_SESSION_TIMEOUT):
-                    session_valid = True
-
-            self.send_json_response({
-                "success": True, "pinSet": True,
-                "sessionValid": session_valid,
-            })
-
-        elif self.command == 'POST':
-            if _is_rate_limited(client_ip):
-                self.send_error_response(
-                    429,
-                    "Rate limit exceeded. Please try again later.")
-                return
-
-            if data is None:
-                try:
-                    content_length = int(self.headers.get('Content-Length', 0))
-                    body = self.rfile.read(content_length).decode('utf-8') if content_length > 0 else ""
-                    data = json.loads(body) if body else {}
-                except (json.JSONDecodeError, ValueError):
-                    self.send_error_response(400, "Invalid JSON in request body")
-                    return
-
-            action = data.get("action", "")
-
-            if action == "verify":
-                if _is_account_locked(client_ip):
-                    self.send_error_response(
-                        403,
-                        "Account locked due to too many failed attempts. "
-                        "Please try again later.")
-                    return
-
-                pin = data.get("pin", "")
-                if not pin:
-                    self.send_error_response(400, "Missing PIN")
-                    return
-                if not isinstance(pin, str):
-                    self.send_error_response(400, "PIN must be a string")
-                    return
-                if not pin.isdigit():
-                    self.send_error_response(
-                        400, "PIN must contain only digits")
-                    return
-                if len(pin) < 4 or len(pin) > 12:
-                    self.send_error_response(
-                        400, "PIN must be between 4 and 12 digits")
-                    return
-
-                from config import _CONFIG
-                pin_hash = _CONFIG.get("pinHash")
-                if not pin_hash:
-                    self.send_error_response(401, "No PIN is set")
-                    return
-
-                salt = _CONFIG.get("pinSalt", "")
-                input_hash = _hash_pin(pin, salt)
-
-                if input_hash == pin_hash:
-                    _pin_failed_attempts[client_ip] = []
-                    session_token = str(uuid.uuid4())
-                    _PIN_SESSIONS[session_token] = {
-                        "created_at": time.time(), "ip": client_ip,
-                    }
-                    self.send_json_response({
-                        "success": True, "sessionValid": True,
-                        "sessionToken": session_token,
-                        "message": "PIN verified successfully",
-                    })
-                else:
-                    if _record_failed_attempt(client_ip, success=False):
-                        self.send_error_response(
-                            403,
-                            "Account locked due to too many failed attempts. "
-                            "Please try again later.")
-                    else:
-                        self.send_error_response(401, "Invalid PIN")
-
-            elif action == "set":
-                from config import _CONFIG, _config_lock, save_config
-                pin = data.get("pin", "")
-                if not pin:
-                    self.send_error_response(400, "Missing PIN")
-                    return
-                if len(pin) < 4:
-                    self.send_error_response(
-                        400, "PIN must be at least 4 digits")
-                    return
-
-                import secrets
-                salt = secrets.token_hex(16)
-                pin_hash = _hash_pin(pin, salt)
-
-                with _config_lock:
-                    _CONFIG["pinHash"] = pin_hash
-                    _CONFIG["pinSalt"] = salt
-                    _CONFIG["pinSetAt"] = int(time.time())
-                save_config(_CONFIG)
-                self.send_json_response({
-                    "success": True,
-                    "message": "PIN set successfully",
-                })
-
-            elif action == "verify-session":
-                session_token = data.get("sessionToken")
-                if not session_token:
-                    self.send_error_response(
-                        400, "Missing session token")
-                    return
-
-                if session_token in _PIN_SESSIONS:
-                    session_data = _PIN_SESSIONS[session_token]
-                    if (time.time() - session_data["created_at"]
-                            < PIN_SESSION_TIMEOUT):
-                        self.send_json_response({
-                            "success": True, "sessionValid": True})
-                        return
-
-                self.send_error_response(
-                    401, "Invalid or expired session")
-
-            elif action == "change":
-                from config import _CONFIG, _config_lock, save_config
-                current_pin = data.get("currentPin", "")
-                new_pin = data.get("newPin", "")
-
-                if not current_pin or not new_pin:
-                    self.send_error_response(
-                        400, "Missing current PIN or new PIN")
-                    return
-                if len(new_pin) < 6:
-                    self.send_error_response(
-                        400, "New PIN must be at least 6 digits")
-                    return
-
-                salt = _CONFIG.get("pinSalt", "")
-                current_hash = _hash_pin(current_pin, salt)
-                stored_hash = _CONFIG.get("pinHash", "")
-
-                if current_hash != stored_hash:
-                    self.send_error_response(401, "Invalid current PIN")
-                    return
-
-                import secrets
-                new_salt = secrets.token_hex(16)
-                new_pin_hash = _hash_pin(new_pin, new_salt)
-
-                with _config_lock:
-                    _CONFIG["pinHash"] = new_pin_hash
-                    _CONFIG["pinSalt"] = new_salt
-                    _CONFIG["pinSetAt"] = int(time.time())
-                save_config(_CONFIG)
-                self.send_json_response({
-                    "success": True,
-                    "message": "PIN changed successfully",
-                })
-
-            else:
-                self.send_error_response(
-                    400,
-                    "Invalid action. Use 'verify', 'set', "
-                    "'verify-session', or 'change'")
-
-    def handle_api_admin_reset_pin(self, data=None):
-        try:
-            if data is None:
-                content_length = int(self.headers.get('Content-Length', 0))
-                body = self.rfile.read(content_length).decode('utf-8') if content_length > 0 else ""
-                data = json.loads(body) if body else {}
-
-            new_pin = data.get("newPin")
-            if not new_pin or len(new_pin) < 4:
-                self.send_error_response(
-                    400, "New PIN must be at least 4 characters long")
-                return
-
-            from main import reset_admin_pin
-            success, message = reset_admin_pin(new_pin)
-
-            if success:
-                self.send_json_response(
-                    {"success": True, "message": message})
-            else:
-                self.send_error_response(400, message)
-        except json.JSONDecodeError:
-            self.send_error_response(
-                400, "Invalid JSON in request body")
-        except Exception as e:
-            self.send_error_response(500, f"Reset error: {str(e)}")
 
     # ─── Model import / export ───────────────────────────────────────────
 

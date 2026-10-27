@@ -1,18 +1,3 @@
-// Send the PIN session with every /api call so the dashboard keeps working when managementApiKey is set
-const _nativeFetch = window.fetch.bind(window);
-window.fetch = (input, init = {}) => {
-    const url = typeof input === 'string' ? input : ((input && input.url) || '');
-    if (url.startsWith('/api/')) {
-        const token = localStorage.getItem('llamashift_pin_session_token');
-        if (token) {
-            const headers = new Headers(init.headers || (typeof input !== 'string' ? input.headers : undefined) || {});
-            if (!headers.has('X-Pin-Session')) headers.set('X-Pin-Session', token);
-            init = { ...init, headers };
-        }
-    }
-    return _nativeFetch(input, init);
-};
-
 // Default runtime parameters
 const DEFAULT_PARAMS = {
     ctxSize: 16384,
@@ -47,7 +32,8 @@ const GAUGE_CIRCUMFERENCE = 251;
 // Initialize
 document.addEventListener('DOMContentLoaded', () => {
     initUI();
-    initPinSecurity(); // Initialize PIN security system
+    initConfigEditor();
+    initModelRemoval();
     initModelsToolbar(); // Search + filter chips for the switchboard
     fetchSystemState(true); // first quick fetch
 
@@ -251,21 +237,10 @@ function initUI() {
         btnConfirmImport.addEventListener('click', handleImportModels);
     }
 
-    // Security PIN button
-    const btnPinSecurity = document.getElementById('btn-pin-security');
-    if (btnPinSecurity) {
-        btnPinSecurity.addEventListener('click', () => {
-            showInitialPinScreen();
-        });
-    }
-
-    // Change PIN button
-    const btnChangePin = document.getElementById('btn-change-pin');
-    if (btnChangePin) {
-        btnChangePin.addEventListener('click', () => {
-            console.log('[DEBUG] Change PIN button clicked');
-            showChangePinScreen();
-        });
+    // Config Editor button in header
+    const btnConfigEditor = document.getElementById('btn-config-editor');
+    if (btnConfigEditor) {
+        btnConfigEditor.addEventListener('click', openConfigEditor);
     }
 }
 
@@ -764,6 +739,15 @@ async function openModelEditConfig(modelId) {
             const optVal = options[i].value;
             options[i].selected = model.devices.includes(optVal);
         }
+    }
+
+    // Wire up delete button in modal
+    const btnDeleteModal = document.getElementById('btn-delete-model-modal');
+    if (btnDeleteModal) {
+        btnDeleteModal.onclick = () => {
+            closeModal('model-config-overlay');
+            promptRemoveModel(model.id, model.name || model.id, model.filename || '');
+        };
     }
 
     openModal('model-config-overlay');
@@ -1439,6 +1423,9 @@ function createModelCardDOM(model) {
             </button>
             <button class="btn btn-secondary btn-chat" id="btn-chat-${model.id}" onclick="launchPlaygroundForModel('${escapeHtml(model.id)}')" title="Test model in Chat Playground" style="display: none;">
                 <i class="fa-solid fa-comments"></i> CHAT
+            </button>
+            <button class="btn btn-secondary btn-delete" onclick="promptRemoveModel('${escapeHtml(model.id)}', '${escapeHtml(model.name || model.id)}', '${escapeHtml(model.filename || '')}')" title="Remove model">
+                <i class="fa-solid fa-trash-can"></i>
             </button>
             <button class="btn btn-start" id="btn-toggle-${model.id}" onclick="toggleModel('${escapeHtml(model.id)}')">
                 <i class="fa-solid fa-play"></i> START SERVER
@@ -2208,1069 +2195,282 @@ async function handleImportModels() {
     }
 }
 
+
 // ========================================= //
-// PIN Security System                       //
+// Config Editor Modal                       //
 // ========================================= //
 
-const PIN_SET_KEY = 'llamashift_pin_set';
-const PIN_SESSION_KEY = 'llamashift_pin_session'; // Timestamp of last successful verification
-const PIN_SESSION_TOKEN_KEY = 'llamashift_pin_session_token';
-const PIN_SESSION_DURATION = 24 * 60 * 60 * 1000; // 24 hours in milliseconds
+function initConfigEditor() {
+    const textarea = document.getElementById('config-editor-textarea');
+    const btnClose = document.getElementById('btn-close-config-editor');
+    const btnCancel = document.getElementById('btn-cancel-config-editor');
+    const btnFormat = document.getElementById('btn-format-config');
+    const btnReload = document.getElementById('btn-reload-config');
+    const btnSave = document.getElementById('btn-save-config-editor');
 
-// DOM Elements for PIN screens (using getters to handle late DOM loading)
-const getPinOverlay = () => document.getElementById('pin-security-overlay');
-const getCreateDisplay = () => Array.from(document.querySelectorAll('#pin-create-display .pin-digit'));
-const getConfirmDisplay = () => Array.from(document.querySelectorAll('#pin-confirm-display .pin-digit'));
-const getVerifyDisplay = () => Array.from(document.querySelectorAll('#pin-verify-display .pin-digit'));
+    if (btnClose) btnClose.addEventListener('click', () => closeModal('config-editor-overlay'));
+    if (btnCancel) btnCancel.addEventListener('click', () => closeModal('config-editor-overlay'));
 
-// DOM Elements for Change PIN screens
-const getChangeVerifyDisplay = () => Array.from(document.querySelectorAll('#pin-change-verify-display .pin-digit'));
-const getChangeNewDisplay = () => Array.from(document.querySelectorAll('#pin-change-new-display .pin-digit'));
-const getChangeConfirmDisplay = () => Array.from(document.querySelectorAll('#pin-change-confirm-display .pin-digit'));
-const getChangeSection = () => document.getElementById('pin-change-section');
-const getChangeVerifyStep = () => document.getElementById('change-verify-step');
-const getChangeNewStep = () => document.getElementById('change-new-step');
-const getChangeConfirmStep = () => document.getElementById('change-confirm-step');
-const getStep1 = () => document.getElementById('step-1');
-const getStep2 = () => document.getElementById('step-2');
-const getStep3 = () => document.getElementById('step-3');
+    if (textarea) {
+        // Tab key support - insert 4 spaces
+        textarea.addEventListener('keydown', (e) => {
+            if (e.key === 'Tab') {
+                e.preventDefault();
+                const start = textarea.selectionStart;
+                const end = textarea.selectionEnd;
+                const value = textarea.value;
+                textarea.value = value.substring(0, start) + '    ' + value.substring(end);
+                textarea.selectionStart = textarea.selectionEnd = start + 4;
+                validateConfigEditorContent();
+            }
+        });
 
-const PinSecurity = {
-    currentPin: '',
-    confirmedPin: '',
-    maxDigits: 6,
+        // Realtime syntax check and line/char counting
+        textarea.addEventListener('input', validateConfigEditorContent);
+    }
 
-    /**
-     * Check if PIN exists
-     */
-    hasPin: function() {
-        return localStorage.getItem(PIN_SET_KEY) === 'true';
-    },
+    if (btnFormat) {
+        btnFormat.addEventListener('click', () => {
+            if (!textarea) return;
+            try {
+                const parsed = JSON.parse(textarea.value);
+                textarea.value = JSON.stringify(parsed, null, 4);
+                validateConfigEditorContent();
+                showToast('JSON formatted with 4 spaces', 'success');
+            } catch (err) {
+                showToast('Cannot format: ' + err.message, 'error');
+            }
+        });
+    }
 
-    /**
-     * Save PIN state locally for client-side flow
-     */
-    savePin: async function(pin) {
-        localStorage.setItem(PIN_SET_KEY, 'true');
+    if (btnReload) {
+        btnReload.addEventListener('click', () => {
+            loadRawConfig(true);
+        });
+    }
+
+    if (btnSave) {
+        btnSave.addEventListener('click', saveRawConfig);
+    }
+}
+
+async function openConfigEditor() {
+    openModal('config-editor-overlay');
+    await loadRawConfig(false);
+}
+
+async function loadRawConfig(notify = false) {
+    const textarea = document.getElementById('config-editor-textarea');
+    if (!textarea) return;
+    try {
+        const response = await fetch('/api/config/raw');
+        const data = await response.json();
+        if (data.success && typeof data.content === 'string') {
+            textarea.value = data.content;
+            validateConfigEditorContent();
+            if (notify) {
+                showToast('Configuration reloaded from server', 'info');
+            }
+        } else {
+            showToast(data.error || 'Failed to load config.json', 'error');
+        }
+    } catch (err) {
+        showToast('Network error loading config.json: ' + err.message, 'error');
+    }
+}
+
+function validateConfigEditorContent() {
+    const textarea = document.getElementById('config-editor-textarea');
+    const statusPill = document.getElementById('config-editor-status');
+    const details = document.getElementById('config-editor-details');
+    const linesEl = document.getElementById('config-editor-lines');
+    const charsEl = document.getElementById('config-editor-chars');
+    const btnSave = document.getElementById('btn-save-config-editor');
+
+    if (!textarea) return;
+    const val = textarea.value;
+    const lines = val.split('\n').length;
+    const chars = val.length;
+
+    if (linesEl) linesEl.textContent = 'Lines: ' + lines;
+    if (charsEl) charsEl.textContent = 'Characters: ' + chars;
+
+    try {
+        JSON.parse(val);
+        if (statusPill) {
+            statusPill.className = 'editor-status-pill status-valid';
+            statusPill.innerHTML = '<i class="fa-solid fa-check"></i> Valid JSON';
+        }
+        if (details) {
+            details.className = 'status-details';
+            details.textContent = 'Ready to save';
+        }
+        if (btnSave) btnSave.disabled = false;
         return true;
-    },
-
-    /**
-     * Verify a PIN with the backend and return whether it is valid
-     */
-    verifyPin: async function(pin) {
-        if (!pin) return false;
-
-        try {
-            const response = await fetch('/api/pin', {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json'
-                },
-                body: JSON.stringify({
-                    action: 'verify',
-                    pin: pin
-                })
-            });
-
-            if (!response.ok) {
-                return false;
-            }
-
-            const data = await response.json();
-            if (data && data.success === true && data.sessionToken) {
-                localStorage.setItem(PIN_SESSION_TOKEN_KEY, data.sessionToken);
-            }
-            return data && data.success === true;
-        } catch (error) {
-            console.error('PIN verify failed:', error);
-            return false;
+    } catch (err) {
+        if (statusPill) {
+            statusPill.className = 'editor-status-pill status-invalid';
+            statusPill.innerHTML = '<i class="fa-solid fa-xmark"></i> Syntax Error';
         }
-    },
-
-    /**
-     * Check PIN validity and update session
-     */
-    getPinStatus: async function() {
-        try {
-            const headers = {
-                'Content-Type': 'application/json'
-            };
-            const sessionToken = localStorage.getItem(PIN_SESSION_TOKEN_KEY);
-            if (sessionToken) {
-                headers['X-Pin-Session'] = sessionToken;
-            }
-
-            const response = await fetch('/api/pin', {
-                method: 'GET',
-                headers
-            });
-            if (!response.ok) {
-                return { pinSet: this.hasPin(), sessionValid: false };
-            }
-            const data = await response.json();
-            return {
-                pinSet: data.pinSet === true || this.hasPin(),
-                sessionValid: data.sessionValid === true
-            };
-        } catch (error) {
-            console.error('Failed to fetch PIN status:', error);
-            return { pinSet: this.hasPin(), sessionValid: false };
+        if (details) {
+            details.className = 'status-details error';
+            details.textContent = err.message;
         }
-    },
-
-    checkPinSecurity: async function() {
-        if (!this.isSessionValid()) {
-            const status = await this.getPinStatus();
-            if (status.pinSet && status.sessionValid) {
-                this.updateSession();
-            }
-        }
-        return this.isSessionValid();
-    },
-
-    /**
-     * Check if session is still valid (within 24 hours)
-     */
-    isSessionValid: function() {
-        const lastSessionTime = localStorage.getItem(PIN_SESSION_KEY);
-        if (!lastSessionTime) return false;
-        const now = Date.now();
-        return (now - lastSessionTime) < PIN_SESSION_DURATION;
-    },
-
-    /**
-     * Update session timestamp
-     */
-    updateSession: function(sessionToken) {
-        if (sessionToken) {
-            localStorage.setItem(PIN_SESSION_TOKEN_KEY, sessionToken);
-        }
-        localStorage.setItem(PIN_SESSION_KEY, Date.now());
-    },
-
-    /**
-     * Clear PIN (for debugging/testing)
-     */
-    clearPin: function() {
-        localStorage.removeItem(PIN_SET_KEY);
-        localStorage.removeItem(PIN_SESSION_KEY);
-    },
-
-};
-
-/**
- * Handle PIN creation (first step of PIN setup)
- */
-function handleCreatePin() {
-    const pin = PinSecurity.currentPin;
-    const errorEl = document.getElementById('pin-create-error');
-    
-    if (!pin || pin.length < 6) {
-        if (errorEl) {
-            errorEl.textContent = 'PIN must be at least 6 digits';
-            errorEl.style.display = 'block';
-        }
-        return;
+        if (btnSave) btnSave.disabled = true;
+        return false;
     }
-    
-    // Advance to confirm step
-    showConfirmPinScreen();
 }
 
-/**
- * Handle PIN confirmation (second step of PIN setup)
- */
-async function handleConfirmPin() {
-    const pin = PinSecurity.confirmedPin;
-    const createPin = PinSecurity.currentPin;
-    const errorEl = document.getElementById('pin-confirm-error');
-    
-    if (!pin || pin.length < 6) {
-        if (errorEl) {
-            errorEl.textContent = 'PIN must be at least 6 digits';
-            errorEl.style.display = 'block';
-        }
+async function saveRawConfig() {
+    const textarea = document.getElementById('config-editor-textarea');
+    const btnSave = document.getElementById('btn-save-config-editor');
+    if (!textarea) return;
+
+    if (!validateConfigEditorContent()) {
+        showToast('Cannot save: Invalid JSON syntax', 'error');
         return;
     }
-    
-    if (pin !== createPin) {
-        if (errorEl) {
-            errorEl.textContent = 'PINs do not match';
-            errorEl.style.display = 'block';
-        }
-        return;
+
+    const originalHtml = btnSave ? btnSave.innerHTML : '';
+    if (btnSave) {
+        btnSave.disabled = true;
+        btnSave.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Saving...';
     }
-    
-    // Show loading state
-    const confirmBtn = document.getElementById('pin-confirm-done-btn');
-    confirmBtn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Setting...';
-    confirmBtn.disabled = true;
-    
+
     try {
-        const response = await fetch('/api/pin', {
+        const response = await fetch('/api/config/raw', {
             method: 'POST',
-            headers: {
-                'Content-Type': 'application/json'
-            },
-            body: JSON.stringify({
-                action: 'set',
-                pin: pin
-            })
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ content: textarea.value })
         });
-        
         const data = await response.json();
-        
         if (response.ok && data.success) {
-            // Store local flag that a PIN exists for client refresh behavior
-            await PinSecurity.savePin(pin);
-            // Clear PIN state
-            PinSecurity.currentPin = '';
-            PinSecurity.confirmedPin = '';
-            // Clear displays
-            getCreateDisplay().forEach(d => {
-                d.textContent = '';
-                d.classList.remove('filled');
-            });
-            getConfirmDisplay().forEach(d => {
-                d.textContent = '';
-                d.classList.remove('filled');
-            });
-            // Hide overlay
-            hidePinOverlay();
-            showToast('PIN set successfully', 'success');
+            showToast('Configuration saved and applied successfully', 'success');
+            closeModal('config-editor-overlay');
+            fetchSystemState(true);
         } else {
-            if (errorEl) {
-                errorEl.textContent = data.message || 'Failed to set PIN';
-                errorEl.style.display = 'block';
-            }
+            showToast(data.error || 'Failed to save configuration', 'error');
         }
-    } catch (error) {
-        console.error('PIN set error:', error);
-        if (errorEl) {
-            errorEl.textContent = 'Network error';
-            errorEl.style.display = 'block';
-        }
+    } catch (err) {
+        showToast('Error saving configuration: ' + err.message, 'error');
     } finally {
-        confirmBtn.innerHTML = '<i class="fa-solid fa-check"></i> Done';
-        confirmBtn.disabled = false;
-    }
-}
-
-/**
- * Handle PIN verification
- */
-async function handlePinVerification() {
-    // Get the PIN from the display (since we're using display digits, not a text input)
-    const pin = PinSecurity.currentPin;
-    const errorEl = document.getElementById('pin-verify-error');
-    
-    if (!pin) {
-        if (errorEl) {
-            errorEl.textContent = 'Please enter your PIN';
-            errorEl.style.display = 'block';
+        if (btnSave) {
+            btnSave.disabled = false;
+            btnSave.innerHTML = originalHtml;
         }
-        return;
-    }
-    
-    // Show loading state
-    const verifyBtn = document.getElementById('pin-verify-done-btn');
-    const originalBtnText = verifyBtn.innerHTML;
-    verifyBtn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Verifying...';
-    verifyBtn.disabled = true;
-    
-    try {
-        const isVerified = await PinSecurity.verifyPin(pin);
-
-        if (isVerified) {
-            PinSecurity.updateSession();
-            PinSecurity.currentPin = '';
-            PinSecurity.confirmedPin = '';
-            hidePinOverlay();
-        } else {
-            if (errorEl) {
-                errorEl.textContent = 'Invalid PIN';
-                errorEl.style.display = 'block';
-            }
-            // Clear the PIN display
-            getVerifyDisplay().forEach(d => {
-                d.textContent = '';
-                d.classList.remove('filled');
-            });
-            PinSecurity.currentPin = '';
-        }
-    } catch (error) {
-        console.error('PIN verification error:', error);
-        if (errorEl) {
-            errorEl.textContent = 'Network error. Please try again.';
-            errorEl.style.display = 'block';
-        }
-    } finally {
-        // Restore button state
-        verifyBtn.innerHTML = originalBtnText;
-        verifyBtn.disabled = false;
-    }
-}
-
-/**
- * Show the appropriate PIN screen on page load
- */
-async function showInitialPinScreen() {
-    const status = await PinSecurity.getPinStatus();
-
-    if (status.pinSet) {
-        if (PinSecurity.isSessionValid()) {
-            // Already verified locally, no PIN overlay needed
-            return;
-        }
-
-        // Ask user to verify with current PIN
-        showVerifyPinScreen();
-    } else {
-        showCreatePinScreen();
-    }
-}
-
-/**
- * Setup keypad button event listeners
- */
-function setupKeypadListeners() {
-    // Use event delegation for all keypad buttons
-    document.addEventListener('click', function(e) {
-        if (e.target.classList.contains('pin-key')) {
-            const button = e.target;
-            const digit = button.getAttribute('data-key') || button.textContent.trim();
-            const action = button.getAttribute('data-action');
-            
-            // Get current mode from the DOM
-            const currentMode = getCurrentPinMode();
-            
-            // Handle clear action
-            if (action === 'clear') {
-                // Clear current PIN in memory
-                if (currentMode === 'create') {
-                    PinSecurity.currentPin = '';
-                } else if (currentMode === 'confirm') {
-                    PinSecurity.confirmedPin = '';
-                } else if (currentMode === 'verify') {
-                    PinSecurity.currentPin = '';
-                } else if (currentMode === 'change') {
-                    handleChangePinClear();
-                }
-                
-                // Clear display
-                if (currentMode === 'create') {
-                    getCreateDisplay().forEach(d => {
-                        d.textContent = '';
-                        d.classList.remove('filled');
-                    });
-                } else if (currentMode === 'confirm') {
-                    getConfirmDisplay().forEach(d => {
-                        d.textContent = '';
-                        d.classList.remove('filled');
-                    });
-                } else if (currentMode === 'verify') {
-                    getVerifyDisplay().forEach(d => {
-                        d.textContent = '';
-                        d.classList.remove('filled');
-                    });
-                }
-                return;
-            }
-            
-            // Handle done action
-            if (action === 'done') {
-                if (currentMode === 'create') {
-                    handleCreatePin();
-                } else if (currentMode === 'confirm') {
-                    handleConfirmPin();
-                } else if (currentMode === 'verify') {
-                    handlePinVerification();
-                }
-                return;
-            }
-            
-            // Handle change PIN specific actions (verify, new, confirm buttons)
-            if (currentMode === 'change' && action && action.startsWith('change-')) {
-                handleChangePinAction(action);
-                return;
-            }
-
-            // Handle cancel button clicks in the change PIN flow
-            if (e.target.closest('.pin-cancel-btn')) {
-                handleCancelChangePin();
-                return;
-            }
-            
-            // Only process numeric digits
-            if (digit && !isNaN(digit) && digit !== '') {
-                // Handle digit input based on current mode
-                if (currentMode === 'create') {
-                    // Add digit to create display
-                    const emptySlotIndex = Array.from(getCreateDisplay()).findIndex(d => !d.textContent);
-                    if (emptySlotIndex !== -1) {
-                        getCreateDisplay()[emptySlotIndex].textContent = digit;
-                        getCreateDisplay()[emptySlotIndex].classList.add('filled');
-                        PinSecurity.currentPin += digit;
-                    }
-                } else if (currentMode === 'confirm') {
-                    // Add digit to confirm display
-                    const emptySlotIndex = Array.from(getConfirmDisplay()).findIndex(d => !d.textContent);
-                    if (emptySlotIndex !== -1) {
-                        getConfirmDisplay()[emptySlotIndex].textContent = digit;
-                        getConfirmDisplay()[emptySlotIndex].classList.add('filled');
-                        PinSecurity.confirmedPin += digit;
-                    }
-                } else if (currentMode === 'verify') {
-                    // Add digit to verify display
-                    const emptySlotIndex = Array.from(getVerifyDisplay()).findIndex(d => !d.textContent);
-                    if (emptySlotIndex !== -1) {
-                        getVerifyDisplay()[emptySlotIndex].textContent = digit;
-                        getVerifyDisplay()[emptySlotIndex].classList.add('filled');
-                        PinSecurity.currentPin += digit;
-                    }
-                } else if (currentMode === 'change') {
-                    // Add digit to change PIN display
-                    handleChangePinDigit(digit);
-                }
-            }
-        }
-    });
-}
-
-
-/**
- * Handle clear input
- */
-function handleClearInput() {
-    const currentMode = getCurrentPinMode();
-
-    if (currentMode === 'create') {
-        // Remove last digit
-        const digits = Array.from(getCreateDisplay());
-        for (let i = digits.length - 1; i >= 0; i--) {
-            if (digits[i].textContent) {
-                digits[i].textContent = '';
-                digits[i].classList.remove('filled');
-                PinSecurity.currentPin = PinSecurity.currentPin.slice(0, -1);
-                break;
-            }
-        }
-    } else if (currentMode === 'confirm') {
-        const digits = Array.from(getConfirmDisplay());
-        for (let i = digits.length - 1; i >= 0; i--) {
-            if (digits[i].textContent) {
-                digits[i].textContent = '';
-                digits[i].classList.remove('filled');
-                PinSecurity.confirmedPin = PinSecurity.confirmedPin.slice(0, -1);
-                break;
-            }
-        }
-    } else if (currentMode === 'verify') {
-        const digits = Array.from(getVerifyDisplay());
-        for (let i = digits.length - 1; i >= 0; i--) {
-            if (digits[i].textContent) {
-                digits[i].textContent = '';
-                digits[i].classList.remove('filled');
-                PinSecurity.currentPin = PinSecurity.currentPin.slice(0, -1);
-                break;
-            }
-        }
-    }
-}
-
-/**
- * Handle done input (submit PIN)
- */
-async function handleDoneInput() {
-    const currentMode = getCurrentPinMode();
-
-    if (currentMode === 'create') {
-        if (PinSecurity.currentPin.length !== 6) {
-            showToast('PIN must be exactly 6 digits', 'error');
-            return;
-        }
-        showConfirmPinScreen();
-    } else if (currentMode === 'confirm') {
-        if (PinSecurity.confirmedPin.length !== 6) {
-            showPinError('pin-confirm-section', 'Please confirm your 6-digit PIN');
-            return;
-        }
-        if (PinSecurity.currentPin === PinSecurity.confirmedPin) {
-            PinSecurity.savePin(PinSecurity.currentPin);
-            showToast('Security PIN created successfully!', 'success');
-            showVerifyPinScreen();
-        } else {
-            showPinError('pin-confirm-section', 'PINs do not match. Please try again.');
-            // Reset confirmation input
-            PinSecurity.confirmedPin = '';
-            getConfirmDisplay().forEach(d => {
-                d.textContent = '';
-                d.classList.remove('filled');
-            });
-        }
-    } else if (currentMode === 'verify') {
-        if (PinSecurity.currentPin.length !== 6) {
-            showPinError('pin-verify-section', 'Please enter your 6-digit PIN');
-            return;
-        }
-        
-        // Show loading state
-        const verifyOverlay = document.getElementById('pin-security-overlay');
-        const doneBtn = document.querySelector('[data-action="done"]');
-        if (doneBtn) {
-            doneBtn.textContent = 'Verifying...';
-            doneBtn.disabled = true;
-        }
-        
-        const isVerified = await PinSecurity.verifyPin(PinSecurity.currentPin);
-        
-        // Restore button
-        if (doneBtn) {
-            doneBtn.textContent = 'DONE';
-            doneBtn.disabled = false;
-        }
-        
-        if (isVerified) {
-            // PIN correct - allow access
-            PinSecurity.updateSession(); // Update session timestamp for 24-hour validity
-            hidePinOverlay();
-        } else {
-            showPinError('pin-verify-section', 'Incorrect PIN. Please try again.');
-            // Add error styling to digits
-            getVerifyDisplay().forEach(d => d.classList.add('error'));
-            setTimeout(() => {
-                PinSecurity.currentPin = '';
-                getVerifyDisplay().forEach(d => {
-                    d.textContent = '';
-                    d.classList.remove('filled');
-                    d.classList.remove('error');
-                });
-            }, 500);
-        }
-    }
-}
-
-/**
- * Get current PIN mode
- */
-function getCurrentPinMode() {
-    if (document.getElementById('pin-create-section').classList.contains('active')) {
-        return 'create';
-    } else if (document.getElementById('pin-confirm-section').classList.contains('active')) {
-        return 'confirm';
-    } else if (document.getElementById('pin-verify-section').classList.contains('active')) {
-        return 'verify';
-    } else if (document.getElementById('pin-change-section').classList.contains('active')) {
-        return 'change';
-    }
-    return null;
-}
-
-/**
- * Show error message
- */
-function showPinError(elementId, message) {
-    const errorEl = document.getElementById(elementId === 'pin-create-section' ? null : 
-        elementId === 'pin-confirm-section' ? 'pin-confirm-error' : 'pin-verify-error');
-    
-    if (errorEl) {
-        errorEl.textContent = message;
-        errorEl.style.display = 'block';
-    }
-}
-
-/**
- * Show Create PIN Screen
- */
-function showCreatePinScreen() {
-    // Reset PIN storage
-    PinSecurity.currentPin = '';
-    
-    // Clear all displays
-    getCreateDisplay().forEach(d => {
-        d.textContent = '';
-        d.classList.remove('filled');
-    });
-    getConfirmDisplay().forEach(d => {
-        d.textContent = '';
-        d.classList.remove('filled');
-    });
-    getVerifyDisplay().forEach(d => {
-        d.textContent = '';
-        d.classList.remove('filled');
-    });
-    
-    // Show create section, hide others
-    const createSection = document.getElementById('pin-create-section');
-    const confirmSection = document.getElementById('pin-confirm-section');
-    const verifySection = document.getElementById('pin-verify-section');
-    
-    if (createSection) createSection.classList.add('active');
-    if (confirmSection) confirmSection.classList.remove('active');
-    if (verifySection) verifySection.classList.remove('active');
-    
-    // Show overlay
-    if (getPinOverlay()) {
-        getPinOverlay().classList.remove('hidden');
-        getPinOverlay().classList.add('open');
-    }
-}
-
-/**
- * Show Confirm PIN Screen
- */
-function showConfirmPinScreen() {
-    // Hide create, show confirm
-    const createSection = document.getElementById('pin-create-section');
-    const confirmSection = document.getElementById('pin-confirm-section');
-    
-    if (createSection) createSection.classList.remove('active');
-    if (confirmSection) confirmSection.classList.add('active');
-    
-    // Clear confirm display
-    PinSecurity.confirmedPin = '';
-    getConfirmDisplay().forEach(d => {
-        d.textContent = '';
-        d.classList.remove('filled');
-    });
-    
-    // Remove error
-    const errorEl = document.getElementById('pin-confirm-error');
-    if (errorEl) {
-        errorEl.textContent = '';
-        errorEl.style.display = 'none';
-    }
-}
-
-/**
- * Show Verify PIN Screen
- */
-function showVerifyPinScreen() {
-    // Hide create and confirm, show verify
-    const createSection = document.getElementById('pin-create-section');
-    const confirmSection = document.getElementById('pin-confirm-section');
-    const verifySection = document.getElementById('pin-verify-section');
-    
-    if (createSection) createSection.classList.remove('active');
-    if (confirmSection) confirmSection.classList.remove('active');
-    if (verifySection) verifySection.classList.add('active');
-    
-    // Clear verify display
-    PinSecurity.currentPin = '';
-    getVerifyDisplay().forEach(d => {
-        d.textContent = '';
-        d.classList.remove('filled');
-    });
-    
-    // Remove error
-    const errorEl = document.getElementById('pin-verify-error');
-    if (errorEl) {
-        errorEl.textContent = '';
-        errorEl.style.display = 'none';
-    }
-    
-    // Show overlay
-    if (getPinOverlay()) {
-        getPinOverlay().classList.remove('hidden');
-        getPinOverlay().classList.add('open');
-    }
-}
-
-/**
- * Hide PIN overlay
- */
-function hidePinOverlay() {
-    if (getPinOverlay()) {
-        getPinOverlay().classList.remove('open');
-        setTimeout(() => {
-            getPinOverlay().classList.add('hidden');
-        }, 300);
     }
 }
 
 // ========================================= //
-// Change PIN System                         //
+// Model Removal Modal                       //
 // ========================================= //
 
-const ChangePin = {
-    currentPin: '',
-    newPin: '',
-    confirmedPin: '',
-    maxDigits: 6,
-};
+let pendingDeleteModel = null;
 
-/**
- * Show Change PIN screen
- */
-function showChangePinScreen() {
-    // Reset all change PIN state
-    ChangePin.currentPin = '';
-    ChangePin.newPin = '';
-    ChangePin.confirmedPin = '';
-    
-    // Clear all displays
-    getChangeVerifyDisplay().forEach(d => {
-        d.textContent = '';
-        d.classList.remove('filled', 'error');
-    });
-    getChangeNewDisplay().forEach(d => {
-        d.textContent = '';
-        d.classList.remove('filled', 'error');
-    });
-    getChangeConfirmDisplay().forEach(d => {
-        d.textContent = '';
-        d.classList.remove('filled', 'error');
-    });
-    
-    // Clear all error messages
-    const verifyErr = document.getElementById('pin-change-verify-error');
-    const newErr = document.getElementById('pin-change-new-error');
-    const confirmErr = document.getElementById('pin-change-confirm-error');
-    if (verifyErr) verifyErr.textContent = '';
-    if (newErr) newErr.textContent = '';
-    if (confirmErr) confirmErr.textContent = '';
-    
-    // Reset step indicators
-    goToChangePinStep(1);
-    
-    // Show change section and overlay
-    const createSection = document.getElementById('pin-create-section');
-    const confirmSection = document.getElementById('pin-confirm-section');
-    const verifySection = document.getElementById('pin-verify-section');
-    const changeSection = document.getElementById('pin-change-section');
+function initModelRemoval() {
+    const btnClose = document.getElementById('btn-close-delete-model');
+    const btnCancel = document.getElementById('btn-cancel-delete-model');
+    const btnConfirm = document.getElementById('btn-confirm-delete-model');
 
-    if (createSection) createSection.classList.remove('active');
-    if (confirmSection) confirmSection.classList.remove('active');
-    if (verifySection) verifySection.classList.remove('active');
-    if (changeSection) changeSection.classList.add('active');
+    if (btnClose) btnClose.addEventListener('click', () => {
+        closeModal('delete-model-overlay');
+        pendingDeleteModel = null;
+    });
+    if (btnCancel) btnCancel.addEventListener('click', () => {
+        closeModal('delete-model-overlay');
+        pendingDeleteModel = null;
+    });
 
-    if (getPinOverlay()) {
-        getPinOverlay().classList.remove('hidden');
-        getPinOverlay().classList.add('open');
+    if (btnConfirm) {
+        btnConfirm.addEventListener('click', handleConfirmDeleteModel);
     }
 }
 
-/**
- * Go to a specific step in the change PIN flow
- */
-function goToChangePinStep(step) {
-    // Hide all steps
-    if (getChangeVerifyStep()) getChangeVerifyStep().classList.remove('active');
-    if (getChangeNewStep()) getChangeNewStep().classList.remove('active');
-    if (getChangeConfirmStep()) getChangeConfirmStep().classList.remove('active');
-    
-    // Update step indicators
-    if (getStep1()) { getStep1().classList.toggle('active', step >= 1); getStep1().classList.toggle('completed', step > 1); }
-    if (getStep2()) { getStep2().classList.toggle('active', step >= 2); getStep2().classList.toggle('completed', step > 2); }
-    if (getStep3()) { getStep3().classList.toggle('active', step >= 3); }
-    
-    // Show current step
-    if (step === 1 && getChangeVerifyStep()) getChangeVerifyStep().classList.add('active');
-    else if (step === 2 && getChangeNewStep()) getChangeNewStep().classList.add('active');
-    else if (step === 3 && getChangeConfirmStep()) getChangeConfirmStep().classList.add('active');
-}
+function promptRemoveModel(modelId, modelName, modelFilename) {
+    pendingDeleteModel = { id: modelId, name: modelName || modelId, filename: modelFilename || '' };
 
-/**
- * Show error in change PIN flow
- */
-function showChangePinError(step, message) {
-    const errorId = step === 1 ? 'pin-change-verify-error' :
-                    step === 2 ? 'pin-change-new-error' :
-                    'pin-change-confirm-error';
-    const errorEl = document.getElementById(errorId);
-    if (errorEl) {
-        errorEl.textContent = message;
-        errorEl.style.display = 'block';
-    }
-}
+    const nameEl = document.getElementById('delete-model-name-display');
+    const idEl = document.getElementById('delete-model-id-display');
+    const activeWarning = document.getElementById('delete-model-active-warning');
+    const fileContainer = document.getElementById('delete-model-file-container');
+    const fileDisplay = document.getElementById('delete-model-file-display');
+    const fileCheckbox = document.getElementById('delete-model-file-checkbox');
 
-/**
- * Handle change PIN verification (step 1)
- */
-async function handleChangePinVerify() {
-    const pin = ChangePin.currentPin;
-    
-    if (pin.length !== 6) {
-        showChangePinError(1, 'Please enter your 6-digit PIN');
-        return;
+    if (nameEl) nameEl.textContent = modelName || modelId;
+    if (idEl) idEl.textContent = modelId;
+
+    // Check if model is currently running
+    const model = appState.models.find(m => m.id === modelId);
+    const isRunning = model && model.status === 'running';
+    if (activeWarning) {
+        activeWarning.style.display = isRunning ? 'flex' : 'none';
     }
-    
-    // Show loading state
-    const btn = document.querySelector('[data-action="change-verify"]');
-    const originalText = btn ? btn.textContent : '';
-    if (btn) {
-        btn.textContent = 'VERIFYING...';
-        btn.disabled = true;
-    }
-    
-    try {
-        const response = await fetch('/api/pin', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-                action: 'verify',
-                pin: pin
-            })
-        });
-        
-        const data = await response.json();
-        
-        if (response.ok && data.success) {
-            // Current PIN is correct, move to step 2
-            goToChangePinStep(2);
-            // Clear the verify display but keep current PIN value for comparison
-            getChangeVerifyDisplay().forEach(d => {
-                d.textContent = '';
-                d.classList.remove('filled');
-            });
+
+    if (fileContainer) {
+        if (modelFilename) {
+            fileContainer.style.display = 'block';
+            if (fileDisplay) fileDisplay.textContent = modelFilename;
+            if (fileCheckbox) fileCheckbox.checked = false;
         } else {
-            showChangePinError(1, data.message || 'Invalid current PIN');
-            getChangeVerifyDisplay().forEach(d => d.classList.add('error'));
-            setTimeout(() => {
-                getChangeVerifyDisplay().forEach(d => {
-                    d.classList.remove('error');
-                    d.textContent = '';
-                });
-                ChangePin.currentPin = '';
-            }, 800);
-        }
-    } catch (error) {
-        console.error('Change PIN verification error:', error);
-        showChangePinError(1, 'Network error. Please try again.');
-    } finally {
-        if (btn) {
-            btn.textContent = originalText;
-            btn.disabled = false;
+            fileContainer.style.display = 'none';
         }
     }
+
+    openModal('delete-model-overlay');
 }
 
-/**
- * Handle new PIN entry (step 2)
- */
-function handleChangePinNew() {
-    const pin = ChangePin.newPin;
-    
-    if (pin.length !== 6) {
-        showChangePinError(2, 'Please enter a 6-digit PIN');
-        return;
-    }
-    
-    if (ChangePin.currentPin && pin === ChangePin.currentPin) {
-        showChangePinError(2, 'New PIN must be different from current PIN');
-        return;
-    }
-    
-    // Move to step 3
-    goToChangePinStep(3);
-    // Clear the new PIN display only; keep the new PIN value for confirmation
-    getChangeNewDisplay().forEach(d => {
-        d.textContent = '';
-        d.classList.remove('filled');
-    });
-}
+async function handleConfirmDeleteModel() {
+    if (!pendingDeleteModel) return;
 
-/**
- * Handle change PIN confirmation (step 3)
- */
-async function handleChangePinConfirm() {
-    const pin = ChangePin.confirmedPin;
-    
-    if (pin.length !== 6) {
-        showChangePinError(3, 'Please confirm your 6-digit PIN');
-        return;
+    const btnConfirm = document.getElementById('btn-confirm-delete-model');
+    const fileCheckbox = document.getElementById('delete-model-file-checkbox');
+    const deleteFile = fileCheckbox ? fileCheckbox.checked : false;
+
+    const originalHtml = btnConfirm ? btnConfirm.innerHTML : '';
+    if (btnConfirm) {
+        btnConfirm.disabled = true;
+        btnConfirm.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Removing...';
     }
-    
-    if (pin !== ChangePin.newPin) {
-        showChangePinError(3, 'PINs do not match. Please try again.');
-        getChangeConfirmDisplay().forEach(d => d.classList.add('error'));
-        setTimeout(() => {
-            getChangeConfirmDisplay().forEach(d => {
-                d.classList.remove('error');
-                d.textContent = '';
-            });
-            ChangePin.confirmedPin = '';
-        }, 800);
-        return;
-    }
-    
-    // Show loading state
-    const btn = document.querySelector('[data-action="change-confirm"]');
-    const originalText = btn ? btn.textContent : '';
-    if (btn) {
-        btn.textContent = 'CHANGING...';
-        btn.disabled = true;
-    }
-    
+
+    const modelId = pendingDeleteModel.id;
+
     try {
-        const response = await fetch('/api/pin', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-                action: 'change',
-                currentPin: ChangePin.currentPin,
-                newPin: pin
-            })
-        });
-        
+        const url = '/api/models?model=' + encodeURIComponent(modelId) + '&delete_file=' + deleteFile + '&force=true';
+        const response = await fetch(url, { method: 'DELETE' });
         const data = await response.json();
-        
+
         if (response.ok && data.success) {
-            showToast('PIN changed successfully!', 'success');
-            hidePinOverlay();
+            closeModal('delete-model-overlay');
+            const fileMsg = data.file_deleted ? ' (weights deleted from disk)' : '';
+            showToast("Model '" + modelId + "' removed successfully" + fileMsg, 'success');
+
+            // Animate card removal
+            const card = document.getElementById('card-' + modelId);
+            if (card) {
+                card.style.transition = 'all 0.3s ease';
+                card.style.opacity = '0';
+                card.style.transform = 'scale(0.95)';
+                setTimeout(() => card.remove(), 300);
+            }
+
+            // Update local state
+            appState.models = appState.models.filter(m => m.id !== modelId);
+
+            pendingDeleteModel = null;
+            fetchSystemState(false);
         } else {
-            showChangePinError(3, data.message || 'Failed to change PIN');
+            showToast(data.error || 'Failed to remove model', 'error');
         }
-    } catch (error) {
-        console.error('Change PIN confirmation error:', error);
-        showChangePinError(3, 'Network error. Please try again.');
+    } catch (err) {
+        showToast('Error removing model: ' + err.message, 'error');
     } finally {
-        if (btn) {
-            btn.textContent = originalText;
-            btn.disabled = false;
+        if (btnConfirm) {
+            btnConfirm.disabled = false;
+            btnConfirm.innerHTML = originalHtml;
         }
     }
 }
 
-/**
- * Handle change PIN keypad actions
- */
-function handleChangePinAction(action) {
-    if (action === 'change-verify') {
-        handleChangePinVerify();
-    } else if (action === 'change-new') {
-        handleChangePinNew();
-    } else if (action === 'change-confirm') {
-        handleChangePinConfirm();
-    }
-}
-
-/**
- * Get current change PIN step
- */
-function getCurrentChangePinStep() {
-    if (getChangeVerifyStep() && getChangeVerifyStep().classList.contains('active')) return 1;
-    if (getChangeNewStep() && getChangeNewStep().classList.contains('active')) return 2;
-    if (getChangeConfirmStep() && getChangeConfirmStep().classList.contains('active')) return 3;
-    return null;
-}
-
-/**
- * Handle digit input in change PIN flow
- */
-function handleChangePinDigit(digit) {
-    const step = getCurrentChangePinStep();
-    
-    if (step === 1) {
-        const display = Array.from(getChangeVerifyDisplay());
-        const emptySlot = display.findIndex(d => !d.textContent);
-        if (emptySlot !== -1) {
-            display[emptySlot].textContent = digit;
-            display[emptySlot].classList.add('filled');
-            ChangePin.currentPin += digit;
-        }
-    } else if (step === 2) {
-        const display = Array.from(getChangeNewDisplay());
-        const emptySlot = display.findIndex(d => !d.textContent);
-        if (emptySlot !== -1) {
-            display[emptySlot].textContent = digit;
-            display[emptySlot].classList.add('filled');
-            ChangePin.newPin += digit;
-        }
-    } else if (step === 3) {
-        const display = Array.from(getChangeConfirmDisplay());
-        const emptySlot = display.findIndex(d => !d.textContent);
-        if (emptySlot !== -1) {
-            display[emptySlot].textContent = digit;
-            display[emptySlot].classList.add('filled');
-            ChangePin.confirmedPin += digit;
-        }
-    }
-}
-
-/**
- * Handle clear input in change PIN flow
- */
-function handleChangePinClear() {
-    const step = getCurrentChangePinStep();
-    
-    if (step === 1) {
-        ChangePin.currentPin = ChangePin.currentPin.slice(0, -1);
-        for (let i = getChangeVerifyDisplay().length - 1; i >= 0; i--) {
-            if (getChangeVerifyDisplay()[i].textContent) {
-                getChangeVerifyDisplay()[i].textContent = '';
-                getChangeVerifyDisplay()[i].classList.remove('filled');
-                break;
-            }
-        }
-    } else if (step === 2) {
-        ChangePin.newPin = ChangePin.newPin.slice(0, -1);
-        for (let i = getChangeNewDisplay().length - 1; i >= 0; i--) {
-            if (getChangeNewDisplay()[i].textContent) {
-                getChangeNewDisplay()[i].textContent = '';
-                getChangeNewDisplay()[i].classList.remove('filled');
-                break;
-            }
-        }
-    } else if (step === 3) {
-        ChangePin.confirmedPin = ChangePin.confirmedPin.slice(0, -1);
-        for (let i = getChangeConfirmDisplay().length - 1; i >= 0; i--) {
-            if (getChangeConfirmDisplay()[i].textContent) {
-                getChangeConfirmDisplay()[i].textContent = '';
-                getChangeConfirmDisplay()[i].classList.remove('filled');
-                break;
-            }
-        }
-    }
-}
-
-/**
- * Handle cancel button in change PIN flow
- */
-function handleCancelChangePin() {
-    // Reset all PIN values
-    ChangePin.currentPin = '';
-    ChangePin.newPin = '';
-    ChangePin.confirmedPin = '';
-    
-    // Clear all displays
-    getChangeVerifyDisplay().forEach(d => {
-        d.textContent = '';
-        d.classList.remove('filled', 'error');
-    });
-    getChangeNewDisplay().forEach(d => {
-        d.textContent = '';
-        d.classList.remove('filled', 'error');
-    });
-    getChangeConfirmDisplay().forEach(d => {
-        d.textContent = '';
-        d.classList.remove('filled', 'error');
-    });
-    
-    // Clear all error messages
-    const verifyErr = document.getElementById('pin-change-verify-error');
-    const newErr = document.getElementById('pin-change-new-error');
-    const confirmErr = document.getElementById('pin-change-confirm-error');
-    if (verifyErr) verifyErr.textContent = '';
-    if (newErr) newErr.textContent = '';
-    if (confirmErr) confirmErr.textContent = '';
-    
-    // Reset step indicators
-    goToChangePinStep(1);
-    
-    // Hide the PIN overlay
-    hidePinOverlay();
-}
-
-// ==============================
-// PIN Security Initialization
-// ==============================
-
-/**
- * Initialize PIN security system
- */
-async function initPinSecurity() {
-    setupKeypadListeners();
-    await showInitialPinScreen(); // Ensure the PIN screen is shown if needed
-}
+// Expose functions globally for inline onclick handlers
+window.openConfigEditor = openConfigEditor;
+window.promptRemoveModel = promptRemoveModel;

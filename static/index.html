@@ -11,7 +11,6 @@
     <link rel="icon" type="image/png" href="logo.png">
     <link rel="stylesheet" href="variables.css">
     <link rel="stylesheet" href="base.css">
-    <link rel="stylesheet" href="pin-security.css">
     <link rel="stylesheet" href="dashboard.css">
     <link rel="stylesheet" href="cards.css">
     <link rel="stylesheet" href="playground.css">
@@ -71,8 +70,8 @@
             <button id="btn-refresh" class="btn btn-secondary" title="Force refresh system state">
                 <i class="fa-solid fa-arrows-rotate"></i>
             </button>
-            <button id="btn-change-pin" class="btn btn-warning btn-glow" title="Change your security PIN">
-                <i class="fa-solid fa-key"></i>
+            <button id="btn-config-editor" class="btn btn-secondary btn-glow" title="Config Editor (config.json)">
+                <i class="fa-solid fa-file-code"></i>
             </button>
         </div>
     </header>
@@ -397,6 +396,9 @@
                 </div>
             </div>
             <div class="config-modal-footer">
+                <button id="btn-delete-model-modal" class="btn btn-danger btn-glow" style="margin-right: auto;">
+                    <i class="fa-solid fa-trash"></i> Delete Model
+                </button>
                 <button id="btn-reset-config" class="btn btn-secondary">
                     <i class="fa-solid fa-rotate-left"></i> Reset Defaults
                 </button>
@@ -586,217 +588,91 @@
         </div>
     </div>
 
-    <script src="index.js?v=8"></script>
-
-    <!-- PIN Security Overlay -->
-    <div id="pin-security-overlay" class="pin-security-overlay hidden">
-        <div class="pin-security-container">
-            <!-- Create PIN Section (First time) -->
-            <div id="pin-create-section" class="create-pin-section">
-                <div class="security-lock-icon">
-                    <i class="fa-solid fa-lock"></i>
+    <!-- Config Editor Modal -->
+    <div id="config-editor-overlay" class="modal-overlay">
+        <div class="config-modal config-editor-modal" style="max-width: 860px; width: 92vw;">
+            <div class="config-modal-header">
+                <div class="config-modal-title">
+                    <i class="fa-solid fa-file-code" style="color: var(--neon-cyan);"></i>
+                    CONFIGURATION EDITOR <span class="badge-subtext" style="font-size: 0.75rem; color: var(--text-secondary);">(config.json)</span>
                 </div>
-                <h2>Create Security PIN</h2>
-                <p>Enter a 6-digit PIN to secure your LlamaShift application</p>
-                
-                <div class="pin-display" id="pin-create-display">
-                    <div class="pin-digit"></div>
-                    <div class="pin-digit"></div>
-                    <div class="pin-digit"></div>
-                    <div class="pin-digit"></div>
-                    <div class="pin-digit"></div>
-                    <div class="pin-digit"></div>
-                </div>
-                
-                <div class="pin-keypad">
-                    <button class="pin-key" data-key="1">1</button>
-                    <button class="pin-key" data-key="2">2</button>
-                    <button class="pin-key" data-key="3">3</button>
-                    <button class="pin-key" data-key="4">4</button>
-                    <button class="pin-key" data-key="5">5</button>
-                    <button class="pin-key" data-key="6">6</button>
-                    <button class="pin-key" data-key="7">7</button>
-                    <button class="pin-key" data-key="8">8</button>
-                    <button class="pin-key" data-key="9">9</button>
-                    <button class="pin-key clear-btn" data-action="clear">CLR</button>
-                    <button class="pin-key" data-key="0">0</button>
-                    <button class="pin-key action-btn" data-action="done" id="pin-create-done-btn">DONE</button>
-                </div>
-                <p class="pin-hint">Choose a secure 6-digit PIN</p>
+                <button id="btn-close-config-editor" class="config-modal-close">&times;</button>
             </div>
-
-            <!-- Confirm PIN Section (First time) -->
-            <div id="pin-confirm-section" class="confirm-pin-section">
-                <div class="security-lock-icon">
-                    <i class="fa-solid fa-check-circle"></i>
+            <div class="config-editor-toolbar">
+                <div class="toolbar-left" style="display: flex; gap: 8px;">
+                    <button id="btn-format-config" class="btn btn-secondary" style="font-size: 0.8rem; padding: 6px 12px;" title="Auto-format JSON with 4-space indentation">
+                        <i class="fa-solid fa-wand-magic-sparkles"></i> Format JSON
+                    </button>
+                    <button id="btn-reload-config" class="btn btn-secondary" style="font-size: 0.8rem; padding: 6px 12px;" title="Discard unsaved changes and reload from server">
+                        <i class="fa-solid fa-rotate"></i> Reload
+                    </button>
                 </div>
-                <h2>Confirm Your PIN</h2>
-                <p>Enter the same 6-digit PIN to confirm</p>
-                
-                <div class="pin-display" id="pin-confirm-display">
-                    <div class="pin-digit"></div>
-                    <div class="pin-digit"></div>
-                    <div class="pin-digit"></div>
-                    <div class="pin-digit"></div>
-                    <div class="pin-digit"></div>
-                    <div class="pin-digit"></div>
+                <div class="toolbar-right">
+                    <span id="config-editor-status" class="editor-status-pill status-valid">
+                        <i class="fa-solid fa-check"></i> Valid JSON
+                    </span>
                 </div>
-                
-                <div class="pin-keypad">
-                    <button class="pin-key" data-key="1">1</button>
-                    <button class="pin-key" data-key="2">2</button>
-                    <button class="pin-key" data-key="3">3</button>
-                    <button class="pin-key" data-key="4">4</button>
-                    <button class="pin-key" data-key="5">5</button>
-                    <button class="pin-key" data-key="6">6</button>
-                    <button class="pin-key" data-key="7">7</button>
-                    <button class="pin-key" data-key="8">8</button>
-                    <button class="pin-key" data-key="9">9</button>
-                    <button class="pin-key clear-btn" data-action="clear">CLR</button>
-                    <button class="pin-key" data-key="0">0</button>
-                    <button class="pin-key action-btn" data-action="done" id="pin-confirm-done-btn">DONE</button>
-                </div>
-                <p class="pin-hint">Re-enter your 6-digit PIN</p>
-                <p class="pin-error" id="pin-confirm-error"></p>
             </div>
-
-            <!-- Verify PIN Section (Returning users) -->
-            <div id="pin-verify-section" class="verify-pin-section">
-                <div class="security-lock-icon">
-                    <i class="fa-solid fa-lock"></i>
-                </div>
-                <h2>Enter Your PIN</h2>
-                <p>Please enter your 6-digit PIN to continue</p>
-                
-                <div class="pin-display" id="pin-verify-display">
-                    <div class="pin-digit"></div>
-                    <div class="pin-digit"></div>
-                    <div class="pin-digit"></div>
-                    <div class="pin-digit"></div>
-                    <div class="pin-digit"></div>
-                    <div class="pin-digit"></div>
-                </div>
-                
-                <div class="pin-keypad">
-                    <button class="pin-key" data-key="1">1</button>
-                    <button class="pin-key" data-key="2">2</button>
-                    <button class="pin-key" data-key="3">3</button>
-                    <button class="pin-key" data-key="4">4</button>
-                    <button class="pin-key" data-key="5">5</button>
-                    <button class="pin-key" data-key="6">6</button>
-                    <button class="pin-key" data-key="7">7</button>
-                    <button class="pin-key" data-key="8">8</button>
-                    <button class="pin-key" data-key="9">9</button>
-                    <button class="pin-key clear-btn" data-action="clear">CLR</button>
-                    <button class="pin-key" data-key="0">0</button>
-                    <button class="pin-key action-btn" data-action="done" id="pin-verify-done-btn">LOGIN</button>
-                </div>
-                <p class="pin-error" id="pin-verify-error"></p>
+            <div class="config-editor-body">
+                <textarea id="config-editor-textarea" spellcheck="false" autocomplete="off" autocapitalize="off" placeholder="Loading configuration..."></textarea>
             </div>
-
-            <!-- Change PIN Section (Verify current → Enter new → Confirm new) -->
-            <div id="pin-change-section" class="change-pin-section">
-                <div class="security-lock-icon">
-                    <i class="fa-solid fa-key"></i>
-                </div>
-                <h2>Change Security PIN</h2>
-                <p>Verify your current PIN, then set a new one</p>
-                
-                <!-- Step indicator -->
-                <div class="change-pin-steps">
-                    <span class="step active" id="step-1">1. Verify</span>
-                    <span class="step" id="step-2">2. New PIN</span>
-                    <span class="step" id="step-3">3. Confirm</span>
-                </div>
-                
-                <!-- Step 1: Verify current PIN -->
-                <div id="change-verify-step" class="change-pin-step active">
-                    <div class="pin-display" id="pin-change-verify-display">
-                        <div class="pin-digit"></div>
-                        <div class="pin-digit"></div>
-                        <div class="pin-digit"></div>
-                        <div class="pin-digit"></div>
-                        <div class="pin-digit"></div>
-                        <div class="pin-digit"></div>
-                    </div>
-                    <div class="pin-keypad">
-                        <button class="pin-key" data-key="1">1</button>
-                        <button class="pin-key" data-key="2">2</button>
-                        <button class="pin-key" data-key="3">3</button>
-                        <button class="pin-key" data-key="4">4</button>
-                        <button class="pin-key" data-key="5">5</button>
-                        <button class="pin-key" data-key="6">6</button>
-                        <button class="pin-key" data-key="7">7</button>
-                        <button class="pin-key" data-key="8">8</button>
-                        <button class="pin-key" data-key="9">9</button>
-                        <button class="pin-key clear-btn" data-action="clear">CLR</button>
-                        <button class="pin-key" data-key="0">0</button>
-                        <button class="pin-key action-btn" data-action="change-verify">VERIFY</button>
-                    </div>
-                    <p class="pin-error" id="pin-change-verify-error"></p>
-                </div>
-                
-                <!-- Step 2: Enter new PIN -->
-                <div id="change-new-step" class="change-pin-step">
-                    <div class="pin-display" id="pin-change-new-display">
-                        <div class="pin-digit"></div>
-                        <div class="pin-digit"></div>
-                        <div class="pin-digit"></div>
-                        <div class="pin-digit"></div>
-                        <div class="pin-digit"></div>
-                        <div class="pin-digit"></div>
-                    </div>
-                    <div class="pin-keypad">
-                        <button class="pin-key" data-key="1">1</button>
-                        <button class="pin-key" data-key="2">2</button>
-                        <button class="pin-key" data-key="3">3</button>
-                        <button class="pin-key" data-key="4">4</button>
-                        <button class="pin-key" data-key="5">5</button>
-                        <button class="pin-key" data-key="6">6</button>
-                        <button class="pin-key" data-key="7">7</button>
-                        <button class="pin-key" data-key="8">8</button>
-                        <button class="pin-key" data-key="9">9</button>
-                        <button class="pin-key clear-btn" data-action="clear">CLR</button>
-                        <button class="pin-key" data-key="0">0</button>
-                        <button class="pin-key action-btn" data-action="change-new">NEXT</button>
-                    </div>
-                    <p class="pin-hint">Choose a new 6-digit PIN</p>
-                    <p class="pin-error" id="pin-change-new-error"></p>
-                </div>
-                
-                <!-- Step 3: Confirm new PIN -->
-                <div id="change-confirm-step" class="change-pin-step">
-                    <div class="pin-display" id="pin-change-confirm-display">
-                        <div class="pin-digit"></div>
-                        <div class="pin-digit"></div>
-                        <div class="pin-digit"></div>
-                        <div class="pin-digit"></div>
-                        <div class="pin-digit"></div>
-                        <div class="pin-digit"></div>
-                    </div>
-                    <div class="pin-keypad">
-                        <button class="pin-key" data-key="1">1</button>
-                        <button class="pin-key" data-key="2">2</button>
-                        <button class="pin-key" data-key="3">3</button>
-                        <button class="pin-key" data-key="4">4</button>
-                        <button class="pin-key" data-key="5">5</button>
-                        <button class="pin-key" data-key="6">6</button>
-                        <button class="pin-key" data-key="7">7</button>
-                        <button class="pin-key" data-key="8">8</button>
-                        <button class="pin-key" data-key="9">9</button>
-                        <button class="pin-key clear-btn" data-action="clear">CLR</button>
-                        <button class="pin-key" data-key="0">0</button>
-                        <button class="pin-key action-btn" data-action="change-confirm">CONFIRM</button>
-                    </div>
-                    <p class="pin-hint">Re-enter your new 6-digit PIN</p>
-                    <p class="pin-error" id="pin-change-confirm-error"></p>
-                </div>
-                
-                <!-- Cancel button (always visible) -->
-                <button type="button" class="pin-cancel-btn" id="change-cancel-btn" onclick="handleCancelChangePin(); return false;">Cancel</button>
+            <div class="config-editor-statusbar">
+                <span id="config-editor-lines">Lines: 1</span>
+                <span class="statusbar-divider" style="opacity: 0.3;">|</span>
+                <span id="config-editor-chars">Characters: 0</span>
+                <span class="statusbar-divider" style="opacity: 0.3;">|</span>
+                <span id="config-editor-details" class="status-details">Ready</span>
+            </div>
+            <div class="config-modal-footer">
+                <button id="btn-cancel-config-editor" class="btn btn-secondary">
+                    <i class="fa-solid fa-xmark"></i> Cancel
+                </button>
+                <button id="btn-save-config-editor" class="btn btn-glow btn-start">
+                    <i class="fa-solid fa-floppy-disk"></i> Save & Apply
+                </button>
             </div>
         </div>
     </div>
+
+    <!-- Delete Model Confirmation Modal -->
+    <div id="delete-model-overlay" class="modal-overlay">
+        <div class="config-modal" style="max-width: 480px;">
+            <div class="config-modal-header">
+                <div class="config-modal-title">
+                    <i class="fa-solid fa-trash-can" style="color: #ef4444;"></i>
+                    REMOVE MODEL
+                </div>
+                <button id="btn-close-delete-model" class="config-modal-close">&times;</button>
+            </div>
+            <div class="config-modal-body">
+                <p style="font-size: 0.9rem; color: var(--text-primary); line-height: 1.6;" id="delete-model-message">
+                    Are you sure you want to remove model <strong id="delete-model-name-display" style="color: var(--neon-cyan);"></strong> (<code id="delete-model-id-display"></code>)?
+                </p>
+                <div id="delete-model-active-warning" class="delete-active-warning" style="display: none; margin: 12px 0; padding: 10px 12px; background: rgba(239, 68, 68, 0.12); border: 1px solid rgba(239, 68, 68, 0.4); border-radius: 6px; font-size: 0.85rem; color: #ff9999; line-height: 1.5;">
+                    <i class="fa-solid fa-triangle-exclamation" style="margin-right: 6px; color: #ef4444;"></i>
+                    <span><strong>Active Process Warning:</strong> This model is currently running. Removing it will terminate the running instance.</span>
+                </div>
+                <div id="delete-model-file-container" class="config-field" style="margin-top: 14px; padding: 10px; background: rgba(255, 255, 255, 0.03); border: 1px solid rgba(255, 255, 255, 0.08); border-radius: 6px;">
+                    <label style="display: flex; align-items: flex-start; gap: 10px; cursor: pointer; margin: 0;">
+                        <input type="checkbox" id="delete-model-file-checkbox" style="width: auto; margin-top: 3px;">
+                        <span style="font-size: 0.82rem; line-height: 1.4; color: var(--text-secondary);">
+                            Also delete model weight file from disk: <code id="delete-model-file-display" style="color: #f59e0b; word-break: break-all;"></code> <span style="color: #ef4444; font-weight: 600;">(irreversible)</span>
+                        </span>
+                    </label>
+                </div>
+            </div>
+            <div class="config-modal-footer">
+                <button id="btn-cancel-delete-model" class="btn btn-secondary">
+                    <i class="fa-solid fa-xmark"></i> Cancel
+                </button>
+                <button id="btn-confirm-delete-model" class="btn btn-danger btn-glow">
+                    <i class="fa-solid fa-trash-can"></i> Remove Model
+                </button>
+            </div>
+        </div>
+    </div>
+
+    <script src="index.js?v=9"></script>
 
     <!-- Playground Toggle Button -->
     <button id="btn-playground-toggle" class="footer-playground-btn">

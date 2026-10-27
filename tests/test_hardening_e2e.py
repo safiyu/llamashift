@@ -34,7 +34,7 @@ def chat(port, model, stream=False, timeout=60):
 
 
 def pids_on_port(port):
-    out = subprocess.run(["ps", "-eo", "pid,args"], capture_output=True, text=True).stdout
+    out = subprocess.run(["ps", "-eo", "pid,args", "-ww"], capture_output=True, text=True).stdout
     return [int(line.split(None, 1)[0]) for line in out.splitlines()[1:]
             if f"--port {port}" in line and "llama-server" in line]
 
