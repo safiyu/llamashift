@@ -134,7 +134,7 @@ def find_services(env):
         try:
             result = subprocess.run(
                 ["sc", "query", "LlamaShift"],
-                capture_output=True, text=True, shell=True
+                capture_output=True, text=True, shell=False
             )
             if "STATE" in result.stdout:
                 active = "RUNNING" in result.stdout
@@ -166,7 +166,7 @@ def find_services(env):
         try:
             result = subprocess.run(
                 ["schtasks", "/Query", "/TN", "LlamaShift"],
-                capture_output=True, text=True, shell=True
+                capture_output=True, text=True, shell=False
             )
             if result.returncode == 0:
                 services.append({
@@ -186,6 +186,11 @@ def uninstall_systemd(name, dry_run=False):
         print_info(f"Would stop and disable systemd service '{name}'")
         print_info(f"Would remove /etc/systemd/system/{name}.service")
         return True
+
+    if hasattr(os, "geteuid") and os.geteuid() != 0:
+        print_err("Removing a systemd service requires root privileges.")
+        print_err("Please re-run with: sudo python3 uninstall_service.py")
+        return False
 
     # Stop
     print_info(f"Stopping service '{name}'...")
@@ -237,12 +242,12 @@ def uninstall_windows_service(name, dry_run=False):
     stopped = False
     if nssm_path:
         print_info(f"Stopping service via NSSM...")
-        subprocess.run([nssm_path, "stop", name], capture_output=True, shell=True)
+        subprocess.run([nssm_path, "stop", name], capture_output=True, shell=False)
         stopped = True
 
     if not stopped:
         print_info(f"Stopping service via sc.exe...")
-        subprocess.run(["sc", "stop", name], capture_output=True, shell=True)
+        subprocess.run(["sc", "stop", name], capture_output=True, shell=False)
         stopped = True
         print_ok(f"Service '{name}' stopped")
 
@@ -252,7 +257,7 @@ def uninstall_windows_service(name, dry_run=False):
         print_info(f"Deleting service via NSSM...")
         result = subprocess.run(
             [nssm_path, "remove", name, "confirm"],
-            capture_output=True, shell=True
+            capture_output=True, shell=False
         )
         if result.returncode == 0:
             deleted = True
@@ -261,7 +266,7 @@ def uninstall_windows_service(name, dry_run=False):
         print_info(f"Deleting service via sc.exe...")
         result = subprocess.run(
             ["sc", "delete", name],
-            capture_output=True, text=True, shell=True
+            capture_output=True, text=True, shell=False
         )
         if "SUCCESS" in result.stdout or result.returncode == 0:
             deleted = True
@@ -283,7 +288,7 @@ def uninstall_schtasks(name, dry_run=False):
     print_info(f"Deleting scheduled task '\\{name}'...")
     result = subprocess.run(
         ["schtasks", "/Delete", "/TN", name, "/F"],
-        capture_output=True, text=True, shell=True
+        capture_output=True, text=True, shell=False
     )
     if "SUCCESS" in result.stdout or result.returncode == 0:
         print_ok(f"Scheduled task '\\{name}' removed")
@@ -293,7 +298,7 @@ def uninstall_schtasks(name, dry_run=False):
         return False
 
 
-def cleanup_files(app_dir, dry_run=False):
+def cleanup_files(app_dir, dry_run=False, no_prompt=False):
     """Remove generated files: config.json, venv, task XML."""
     items = []
 
@@ -326,7 +331,7 @@ def cleanup_files(app_dir, dry_run=False):
         print_info("Would remove the above items")
         return True
 
-    if not confirm("  Remove these files?"):
+    if not no_prompt and not confirm("  Remove these files?"):
         print_info("Skipped file cleanup")
         return True
 
@@ -380,53 +385,56 @@ def main():
 
     if not services:
         print_warn("No LlamaShift services found on this system.")
-        print_info("Nothing to uninstall.")
-        return
-
-    # Show discovered services
-    print_info("Discovered services:")
-    for svc in services:
-        svc_type = svc["type"].upper()
-        name = svc.get("name", svc.get("path", "unknown"))
-        status = ""
-        if "active" in svc:
-            status = f" — {C('RUNNING', 'yellow') if svc['active'] else 'stopped'}"
-        print(f"    [{svc_type}] {name}{status}")
-    print()
-
-    # Confirm
-    if not args.dry_run and not args.no_prompt:
-        if not confirm("Proceed with uninstallation?"):
-            print_info("Aborted.")
+        if not (args.all or args.remove_config):
+            print_info("Nothing to uninstall.")
             return
+    else:
+        # Show discovered services
+        print_info("Discovered services:")
+        for svc in services:
+            svc_type = svc["type"].upper()
+            name = svc.get("name", svc.get("path", "unknown"))
+            status = ""
+            if "active" in svc:
+                status = f" — {C('RUNNING', 'yellow') if svc['active'] else 'stopped'}"
+            print(f"    [{svc_type}] {name}{status}")
+        print()
 
-    # Uninstall each service
-    print()
-    for svc in services:
-        svc_type = svc["type"]
+        # Confirm
+        if not args.dry_run and not args.no_prompt:
+            if not confirm("Proceed with uninstallation?"):
+                print_info("Aborted.")
+                return
 
-        if svc_type == "systemd":
-            uninstall_systemd(svc["name"], args.dry_run)
+        # Uninstall each service
+        print()
+        for svc in services:
+            svc_type = svc["type"]
 
-        elif svc_type == "windows-service":
-            uninstall_windows_service(svc["name"], args.dry_run)
+            if svc_type == "systemd":
+                uninstall_systemd(svc["name"], args.dry_run)
 
-        elif svc_type == "schtasks":
-            uninstall_schtasks(svc["name"], args.dry_run)
+            elif svc_type == "windows-service":
+                uninstall_windows_service(svc["name"], args.dry_run)
 
-        # NSSM is a tool, not a service — handled during windows-service removal
+            elif svc_type == "schtasks":
+                uninstall_schtasks(svc["name"], args.dry_run)
+
+            # NSSM is a tool, not a service — handled during windows-service removal
 
     # Cleanup files
     if args.all:
         print()
-        cleanup_files(app_dir, args.dry_run)
+        cleanup_files(app_dir, args.dry_run, no_prompt=args.no_prompt)
 
     # Remove config if requested
+    config_deleted = False
     if args.remove_config and not args.dry_run:
         config_path = app_dir / "config.json"
         if config_path.exists():
-            if confirm("  Delete config.json?"):
+            if args.no_prompt or confirm("  Delete config.json?"):
                 config_path.unlink()
+                config_deleted = True
                 print_ok("Removed config.json")
         else:
             print_info("No config.json found")
@@ -435,16 +443,18 @@ def main():
 
     # Summary
     print_header("Uninstallation Complete")
-    print_ok("LlamaShift services have been removed.")
+    if services:
+        print_ok("LlamaShift services have been removed.")
     print()
 
     if args.dry_run:
         print_info("This was a dry run. No changes were made.")
     else:
         print_info("To reinstall, run the installer again.")
-        print_info("Your model files and config.json are preserved.")
-        if args.remove_config:
-            print_warn("config.json was deleted — you'll need to reconfigure.")
+        if config_deleted:
+            print_warn("Your model files are preserved, but config.json was deleted — you'll need to reconfigure.")
+        else:
+            print_info("Your model files and config.json are preserved.")
 
     print()
     print(C("  Goodbye! 🦙\n", "bold"))

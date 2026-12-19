@@ -19,9 +19,138 @@ let appState = {
     logPollIntervalId: null,
     chatModelId: null,
     chatHistory: [],
+    chatAbortController: null,
     isInitialized: false,
-    serverMode: 'single_port'
+    serverMode: 'single_port',
+    togglingModels: new Set(),
+    fetchInFlight: false,
+    fetchSeq: 0,
+    authModalOpen: false,
+    wsPort: null,
+    ws: null,
+    wsConnected: false,
+    wsReconnectDelay: 2000,
+    wsReconnectTimer: null,
+    wsManualClose: false,
+    httpPollIntervalId: null,
+    activeBenchmarkModel: null,
+    benchmarkRunning: false,
+    benchmarkTimerId: null,
 };
+
+function parseIntOrDefault(val, fallback) {
+    if (val === undefined || val === null || String(val).trim() === '') return fallback;
+    const n = parseInt(val, 10);
+    return Number.isNaN(n) ? fallback : n;
+}
+
+function parseFloatOrDefault(val, fallback) {
+    if (val === undefined || val === null || String(val).trim() === '') return fallback;
+    const n = parseFloat(val);
+    return Number.isNaN(n) ? fallback : n;
+}
+
+function getStoredApiKey() {
+    try {
+        return sessionStorage.getItem('llamashift_api_key') || localStorage.getItem('llamashift_api_key') || '';
+    } catch (e) {
+        return '';
+    }
+}
+
+function setStoredApiKey(key) {
+    try {
+        if (key) {
+            sessionStorage.setItem('llamashift_api_key', key);
+            localStorage.setItem('llamashift_api_key', key);
+        } else {
+            sessionStorage.removeItem('llamashift_api_key');
+            localStorage.removeItem('llamashift_api_key');
+        }
+    } catch (e) { /* private mode */ }
+}
+
+async function apiFetch(url, options = {}) {
+    const headers = Object.assign({}, options.headers || {});
+    const apiKey = getStoredApiKey();
+    if (apiKey && !headers['X-API-Key'] && !headers['Authorization']) {
+        headers['X-API-Key'] = apiKey;
+    }
+    const resp = await fetch(url, Object.assign({}, options, { headers }));
+    if (resp.status === 401 && url.startsWith('/api/') && !appState.authModalOpen) {
+        appState.authModalOpen = true;
+        const overlay = document.getElementById('api-key-overlay');
+        if (overlay) {
+            openModal('api-key-overlay');
+            const input = document.getElementById('api-key-input');
+            if (input) input.focus();
+        }
+    }
+    return resp;
+}
+
+async function populateAvailableFilesList() {
+    const datalist = document.getElementById('available-files-list');
+    if (!datalist) return;
+    try {
+        const res = await apiFetch('/api/files');
+        if (!res.ok) return;
+        const data = await res.json();
+        const files = Array.isArray(data.files) ? data.files : [];
+        datalist.innerHTML = '';
+        files.forEach(f => {
+            const name = typeof f === 'string' ? f : (f && (f.name || f.filename));
+            if (!name) return;
+            const opt = document.createElement('option');
+            opt.value = name;
+            datalist.appendChild(opt);
+        });
+    } catch (e) {
+        // non-fatal
+    }
+}
+
+function syncModeToggleUI(mode) {
+    const toggle = document.getElementById('mode-toggle');
+    const display = document.getElementById('mode-display');
+    const isMulti = mode === 'multi_port';
+    if (toggle) toggle.checked = isMulti;
+    if (display) display.textContent = isMulti ? 'MULTI' : 'SINGLE';
+}
+
+async function handleModeToggleChange() {
+    const toggle = document.getElementById('mode-toggle');
+    if (!toggle) return;
+    const newMode = toggle.checked ? 'multi_port' : 'single_port';
+    const prevMode = appState.serverMode;
+    toggle.disabled = true;
+    try {
+        const res = await apiFetch('/api/config', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ mode: newMode }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (res.ok && data.success) {
+            appState.serverMode = data.mode || newMode;
+            syncModeToggleUI(appState.serverMode);
+            if (data.warning) {
+                showToast(data.warning, 'info');
+            } else {
+                showToast(`Mode switched to ${appState.serverMode === 'multi_port' ? 'MULTI-PORT' : 'SINGLE-PORT'}`, 'success');
+            }
+            await fetchSystemState(false);
+        } else {
+            syncModeToggleUI(prevMode);
+            showToast(data.error || data.message || 'Failed to switch mode', 'error');
+        }
+    } catch (err) {
+        syncModeToggleUI(prevMode);
+        showToast('Error switching mode: ' + err.message, 'error');
+    } finally {
+        toggle.disabled = false;
+    }
+}
 
 // Pending model ID for single-port confirmation modal
 let pendingModelId = null;
@@ -35,12 +164,12 @@ document.addEventListener('DOMContentLoaded', () => {
     initConfigEditor();
     initModelRemoval();
     initModelsToolbar(); // Search + filter chips for the switchboard
-    fetchSystemState(true); // first quick fetch
+    updateWsStatusPill('connecting');
+    fetchSystemState(true).finally(() => {
+        connectTelemetryWS();
+    });
 
-    // Set up continuous state polling (every 2 seconds)
-    setInterval(() => {
-        fetchSystemState(false);
-    }, 2000);
+    window.addEventListener('beforeunload', disconnectTelemetryWS);
 
     // Set up real-time clocks
     setInterval(updateClock, 1000);
@@ -54,10 +183,53 @@ function initUI() {
 
     document.getElementById('btn-stop-all').addEventListener('click', handleStopAll);
 
+    // Header mode toggle
+    const modeToggle = document.getElementById('mode-toggle');
+    if (modeToggle) {
+        modeToggle.addEventListener('change', handleModeToggleChange);
+    }
+
+    // Management API key modal buttons
+    const btnSaveApiKey = document.getElementById('btn-save-api-key');
+    if (btnSaveApiKey) {
+        btnSaveApiKey.addEventListener('click', async () => {
+            const input = document.getElementById('api-key-input');
+            const key = input ? input.value.trim() : '';
+            setStoredApiKey(key);
+            appState.authModalOpen = false;
+            closeModal('api-key-overlay');
+            await fetchSystemState(true);
+            disconnectTelemetryWS();
+            connectTelemetryWS();
+        });
+    }
+
+    // Benchmark modal buttons
+    const btnCloseBenchmark = document.getElementById('btn-close-benchmark');
+    if (btnCloseBenchmark) {
+        btnCloseBenchmark.addEventListener('click', closeBenchmarkModal);
+    }
+    const btnCloseBenchmarkFooter = document.getElementById('btn-close-benchmark-footer');
+    if (btnCloseBenchmarkFooter) {
+        btnCloseBenchmarkFooter.addEventListener('click', closeBenchmarkModal);
+    }
+    const btnRunBenchmark = document.getElementById('btn-run-benchmark');
+    if (btnRunBenchmark) {
+        btnRunBenchmark.addEventListener('click', handleRunBenchmark);
+    }
+    const btnCancelApiKey = document.getElementById('btn-cancel-api-key');
+    if (btnCancelApiKey) {
+        btnCancelApiKey.addEventListener('click', () => {
+            appState.authModalOpen = false;
+            closeModal('api-key-overlay');
+        });
+    }
+
     // Add model button -> open new model overlay
     const btnAddModel = document.getElementById('btn-add-model');
     if (btnAddModel) {
         btnAddModel.addEventListener('click', () => {
+            populateAvailableFilesList();
             openModal('new-model-overlay');
         });
     }
@@ -96,6 +268,13 @@ function initUI() {
     const btnCloseNewModel = document.getElementById('btn-close-new-model');
     if (btnCloseNewModel) {
         btnCloseNewModel.addEventListener('click', () => {
+            closeModal('new-model-overlay');
+        });
+    }
+
+    const btnCancelNewModel = document.getElementById('btn-cancel-new-model');
+    if (btnCancelNewModel) {
+        btnCancelNewModel.addEventListener('click', () => {
             closeModal('new-model-overlay');
         });
     }
@@ -489,11 +668,11 @@ async function handleCreateModel() {
         name,
         desc: descInput ? descInput.value.trim() : '',
         filename,
-        port: portInput ? parseInt(portInput.value) || 9000 : 9000,
-        ctxSize: ctxSizeInput ? parseInt(ctxSizeInput.value) || 16384 : 16384,
-        nParallel: nParallelInput ? parseInt(nParallelInput.value) || 1 : 1,
-        nGpuLayers: nGpuLayersInput ? parseInt(nGpuLayersInput.value) || 99 : 99,
-        batchSize: batchSizeInput ? parseInt(batchSizeInput.value) || 2048 : 2048,
+        port: portInput ? parseIntOrDefault(portInput.value, 9000) : 9000,
+        ctxSize: ctxSizeInput ? parseIntOrDefault(ctxSizeInput.value, 16384) : 16384,
+        nParallel: nParallelInput ? parseIntOrDefault(nParallelInput.value, 1) : 1,
+        nGpuLayers: nGpuLayersInput ? parseIntOrDefault(nGpuLayersInput.value, 99) : 99,
+        batchSize: batchSizeInput ? parseIntOrDefault(batchSizeInput.value, 2048) : 2048,
         devices: deviceSelect ? Array.from(deviceSelect.selectedOptions).map(o => o.value) : ['ROCm0']
     };
 
@@ -504,8 +683,10 @@ async function handleCreateModel() {
         payload.dedicated = dedicatedInput.checked;
     }
 
+    const btnCreate = document.getElementById('btn-create-model');
+    if (btnCreate) btnCreate.disabled = true;
     try {
-        const response = await fetch('/api/models', {
+        const response = await apiFetch('/api/models', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(payload)
@@ -524,10 +705,12 @@ async function handleCreateModel() {
             if (dedicatedInput) dedicatedInput.checked = false;
             await fetchSystemState(true);
         } else {
-            showToast(result.message || 'Failed to create model', 'error');
+            showToast(result.error || result.message || 'Failed to create model', 'error');
         }
     } catch (error) {
         showToast('Error creating model: ' + error.message, 'error');
+    } finally {
+        if (btnCreate) btnCreate.disabled = false;
     }
 }
 
@@ -535,11 +718,12 @@ async function handleCreateModel() {
  * Handle restarting the service
  */
 async function handleRestartService() {
-    // Show loader overlay
+    const btnConfirm = document.getElementById('btn-confirm-restart');
+    if (btnConfirm) btnConfirm.disabled = true;
     showRestartLoader();
-    
+
     try {
-        const response = await fetch('/api/restart', { method: 'POST' });
+        const response = await apiFetch('/api/restart', { method: 'POST' });
         const result = await response.json();
 
         if (result.success) {
@@ -562,11 +746,13 @@ async function handleRestartService() {
             }
         } else {
             hideRestartLoader();
-            showToast(result.message || 'Failed to restart service', 'error');
+            showToast(result.error || result.message || 'Failed to restart service', 'error');
         }
     } catch (error) {
         hideRestartLoader();
         showToast('Error restarting service: ' + error.message, 'error');
+    } finally {
+        if (btnConfirm) btnConfirm.disabled = false;
     }
 }
 
@@ -581,7 +767,7 @@ function showRestartLoader() {
     // Create loader overlay
     const loaderOverlay = document.createElement('div');
     loaderOverlay.id = 'restart-loader-overlay';
-    loaderOverlay.className = 'modal-overlay';
+    loaderOverlay.className = 'modal-overlay open';
     loaderOverlay.innerHTML = `
         <div class="config-modal" style="max-width: 440px;">
             <div class="config-modal-header">
@@ -660,14 +846,14 @@ async function waitForServerToBeReady(maxWaitMs = 60000, pollIntervalMs = 1000) 
 async function handleStartAll() {
     showConfirmModal('Start all stopped models?', async () => {
         try {
-            const response = await fetch('/api/start_all', { method: 'POST' });
+            const response = await apiFetch('/api/start_all', { method: 'POST' });
             const result = await response.json();
 
             if (result.success) {
-                showToast('All models starting...', 'success');
+                showToast(result.message || 'All models starting...', 'success');
                 await fetchSystemState(true);
             } else {
-                showToast(result.message || 'Failed to start all models', 'error');
+                showToast(result.error || result.message || 'Failed to start all models', 'error');
             }
         } catch (error) {
             showToast('Error starting models: ' + error.message, 'error');
@@ -681,14 +867,14 @@ async function handleStartAll() {
 async function handleStopAll() {
     showConfirmModal('Stop all running models?', async () => {
         try {
-            const response = await fetch('/api/stop_all', { method: 'POST' });
+            const response = await apiFetch('/api/stop_all', { method: 'POST' });
             const result = await response.json();
 
             if (result.success) {
-                showToast('All models stopping...', 'success');
+                showToast(result.message || 'All models stopping...', 'success');
                 await fetchSystemState(true);
             } else {
-                showToast(result.message || 'Failed to stop all models', 'error');
+                showToast(result.error || result.message || 'Failed to stop all models', 'error');
             }
         } catch (error) {
             showToast('Error stopping models: ' + error.message, 'error');
@@ -716,28 +902,28 @@ async function openModelEditConfig(modelId) {
     document.getElementById('config-model-id').value = model.id;
     document.getElementById('config-name').value = model.name || '';
     document.getElementById('config-desc').value = model.desc || '';
-    document.getElementById('config-ctxSize').value = model.ctxSize || 16384;
-    document.getElementById('config-nParallel').value = model.nParallel || 1;
-    document.getElementById('config-batchSize').value = model.batchSize || 2048;
-    document.getElementById('config-nGpuLayers').value = model.nGpuLayers || 99;
-    document.getElementById('config-threads').value = model.threads || 0;
-    document.getElementById('config-port').value = model.port || 9000;
-    document.getElementById('config-temperature').value = model.temperature || 0.7;
-    document.getElementById('config-maxTokens').value = model.maxTokens || 4096;
-    document.getElementById('config-topP').value = model.topP || 0.9;
+    document.getElementById('config-ctxSize').value = model.ctxSize ?? 16384;
+    document.getElementById('config-nParallel').value = model.nParallel ?? 1;
+    document.getElementById('config-batchSize').value = model.batchSize ?? 2048;
+    document.getElementById('config-nGpuLayers').value = model.nGpuLayers ?? 99;
+    document.getElementById('config-threads').value = model.threads ?? 0;
+    document.getElementById('config-port').value = model.port ?? 9000;
+    document.getElementById('config-temperature').value = model.temperature ?? 0.7;
+    document.getElementById('config-maxTokens').value = model.maxTokens ?? 4096;
+    document.getElementById('config-topP').value = model.topP ?? 0.9;
     document.getElementById('config-extraArgs').value = (model.extraArgs || []).join(' ');
     const binInput = document.getElementById('config-binaryPath');
     if (binInput) binInput.value = model.binaryPath || '';
     const dedInput = document.getElementById('config-dedicated');
     if (dedInput) dedInput.checked = !!model.dedicated;
 
-    // Set device selections
+    // Set device selections (always reset previous selections)
     const deviceSelect = document.getElementById('config-device');
-    if (deviceSelect && model.devices) {
+    if (deviceSelect) {
+        const selectedSet = new Set(Array.isArray(model.devices) ? model.devices : []);
         const options = deviceSelect.options;
         for (let i = 0; i < options.length; i++) {
-            const optVal = options[i].value;
-            options[i].selected = model.devices.includes(optVal);
+            options[i].selected = selectedSet.has(options[i].value);
         }
     }
 
@@ -767,20 +953,20 @@ async function handleSaveConfig() {
         id: modelId,
         name: document.getElementById('config-name').value,
         desc: document.getElementById('config-desc').value,
-        ctxSize: parseInt(document.getElementById('config-ctxSize').value) || 16384,
-        nParallel: parseInt(document.getElementById('config-nParallel').value) || 1,
-        batchSize: parseInt(document.getElementById('config-batchSize').value) || 2048,
-        nGpuLayers: parseInt(document.getElementById('config-nGpuLayers').value) || 99,
-        threads: parseInt(document.getElementById('config-threads').value) || 0,
-        port: parseInt(document.getElementById('config-port').value) || 9000,
-        temperature: parseFloat(document.getElementById('config-temperature').value) || 0.7,
-        maxTokens: parseInt(document.getElementById('config-maxTokens').value) || 4096,
-        topP: parseFloat(document.getElementById('config-topP').value) || 0.9,
+        ctxSize: parseIntOrDefault(document.getElementById('config-ctxSize').value, 16384),
+        nParallel: parseIntOrDefault(document.getElementById('config-nParallel').value, 1),
+        batchSize: parseIntOrDefault(document.getElementById('config-batchSize').value, 2048),
+        nGpuLayers: parseIntOrDefault(document.getElementById('config-nGpuLayers').value, 99),
+        threads: parseIntOrDefault(document.getElementById('config-threads').value, 0),
+        port: parseIntOrDefault(document.getElementById('config-port').value, 9000),
+        temperature: parseFloatOrDefault(document.getElementById('config-temperature').value, 0.7),
+        maxTokens: parseIntOrDefault(document.getElementById('config-maxTokens').value, 4096),
+        topP: parseFloatOrDefault(document.getElementById('config-topP').value, 0.9),
         extraArgs: document.getElementById('config-extraArgs').value.split(' ').filter(Boolean)
     };
 
     const binInput = document.getElementById('config-binaryPath');
-    if (binInput && binInput.value.trim()) {
+    if (binInput) {
         configData.binaryPath = binInput.value.trim();
     }
     const dedInput = document.getElementById('config-dedicated');
@@ -794,8 +980,10 @@ async function handleSaveConfig() {
         configData.devices = Array.from(deviceSelect.selectedOptions).map(o => o.value);
     }
 
+    const btnSave = document.getElementById('btn-save-config');
+    if (btnSave) btnSave.disabled = true;
     try {
-        const response = await fetch(`/api/models/${modelId}`, {
+        const response = await apiFetch(`/api/models/${encodeURIComponent(modelId)}`, {
             method: 'PUT',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(configData)
@@ -808,10 +996,12 @@ async function handleSaveConfig() {
             closeModal('model-config-overlay');
             await fetchSystemState(true);
         } else {
-            showToast(result.message || 'Failed to save configuration', 'error');
+            showToast(result.error || result.message || 'Failed to save configuration', 'error');
         }
     } catch (error) {
         showToast('Error saving config: ' + error.message, 'error');
+    } finally {
+        if (btnSave) btnSave.disabled = false;
     }
 }
 
@@ -828,15 +1018,15 @@ async function handleResetConfig() {
     // Reset to defaults
     document.getElementById('config-name').value = model.name || '';
     document.getElementById('config-desc').value = model.desc || '';
-    document.getElementById('config-ctxSize').value = model.ctxSize || 16384;
-    document.getElementById('config-nParallel').value = model.nParallel || 1;
-    document.getElementById('config-batchSize').value = model.batchSize || 2048;
-    document.getElementById('config-nGpuLayers').value = model.nGpuLayers || 99;
-    document.getElementById('config-threads').value = model.threads || 0;
-    document.getElementById('config-port').value = model.port || 9000;
-    document.getElementById('config-temperature').value = model.temperature || 0.7;
-    document.getElementById('config-maxTokens').value = model.maxTokens || 4096;
-    document.getElementById('config-topP').value = model.topP || 0.9;
+    document.getElementById('config-ctxSize').value = model.ctxSize ?? 16384;
+    document.getElementById('config-nParallel').value = model.nParallel ?? 1;
+    document.getElementById('config-batchSize').value = model.batchSize ?? 2048;
+    document.getElementById('config-nGpuLayers').value = model.nGpuLayers ?? 99;
+    document.getElementById('config-threads').value = model.threads ?? 0;
+    document.getElementById('config-port').value = model.port ?? 9000;
+    document.getElementById('config-temperature').value = model.temperature ?? 0.7;
+    document.getElementById('config-maxTokens').value = model.maxTokens ?? 4096;
+    document.getElementById('config-topP').value = model.topP ?? 0.9;
     document.getElementById('config-extraArgs').value = (model.extraArgs || []).join(' ');
 
     const binInputReset = document.getElementById('config-binaryPath');
@@ -865,51 +1055,55 @@ function showToast(message, type = 'info') {
         container.id = 'toast-container';
         container.className = 'toast-container';
         document.body.appendChild(container);
+    } else if (!container.classList.contains('toast-container')) {
+        container.classList.add('toast-container');
     }
 
     const toast = document.createElement('div');
-    toast.className = `toast toast-${type} animate-progress`;
-    toast.innerHTML = `
-        <i class="fa-solid ${type === 'success' ? 'fa-check-circle' : type === 'error' ? 'fa-exclamation-circle' : 'fa-info-circle'}"></i>
-        <span class="toast-message">${message}</span>
-        <button class="toast-close" aria-label="Close notification">
-            <i class="fa-solid fa-xmark"></i>
-        </button>
-    `;
+    toast.className = `toast ${type} toast-${type} animate-progress`;
+    const iconEl = document.createElement('i');
+    iconEl.className = `fa-solid toast-icon ${type === 'success' ? 'fa-check-circle' : type === 'error' ? 'fa-exclamation-circle' : 'fa-info-circle'}`;
+    const msgEl = document.createElement('span');
+    msgEl.className = 'toast-message';
+    msgEl.textContent = message == null ? '' : String(message);
+    const closeBtn = document.createElement('button');
+    closeBtn.className = 'toast-close';
+    closeBtn.setAttribute('aria-label', 'Close notification');
+    closeBtn.innerHTML = '<i class="fa-solid fa-xmark"></i>';
+    toast.appendChild(iconEl);
+    toast.appendChild(msgEl);
+    toast.appendChild(closeBtn);
     container.appendChild(toast);
 
-    // Trigger animation
     requestAnimationFrame(() => {
         toast.classList.add('show');
     });
 
-    // Auto-remove after 4 seconds
-    const removeTimeout = setTimeout(() => {
+    const dismiss = () => {
         toast.classList.remove('show');
         setTimeout(() => toast.remove(), 300);
-    }, 4000);
+    };
 
-    // Allow manual close before timeout
-    toast.querySelector('.toast-close').addEventListener('click', (e) => {
+    let removeTimeout = setTimeout(dismiss, 4000);
+
+    closeBtn.addEventListener('click', (e) => {
         e.stopPropagation();
         clearTimeout(removeTimeout);
-        toast.classList.remove('show');
-        setTimeout(() => toast.remove(), 300);
+        dismiss();
     });
 
-    // Keep toast visible on hover (better UX)
     toast.addEventListener('mouseenter', () => {
-        const progress = toast.querySelector('::after');
-        if (progress) {
-            toast.style.setProperty('--animation-paused', 'true');
-            toast.classList.remove('animate-progress');
-            toast.classList.add('pause-progress');
-        }
+        clearTimeout(removeTimeout);
+        toast.style.setProperty('--animation-paused', 'true');
+        toast.classList.remove('animate-progress');
+        toast.classList.add('pause-progress');
     });
 
     toast.addEventListener('mouseleave', () => {
+        toast.style.removeProperty('--animation-paused');
         toast.classList.remove('pause-progress');
         toast.classList.add('animate-progress');
+        removeTimeout = setTimeout(dismiss, 2500);
     });
 }
 
@@ -919,40 +1113,226 @@ function updateClock() {
     clockNode.textContent = now.toTimeString().split(' ')[0];
 }
 
+// ─── WebSocket Telemetry Stream (with HTTP fallback) ──────────────────────
+
+function updateWsStatusPill(state) {
+    const pill = document.getElementById('ws-status-pill');
+    const label = document.getElementById('ws-status-label');
+    if (!pill || !label) return;
+    pill.classList.remove('ws-live', 'ws-fallback', 'ws-connecting');
+    if (state === 'live') {
+        pill.classList.add('ws-live');
+        label.textContent = 'LIVE (WS)';
+        pill.title = 'Connected to real-time WebSocket telemetry stream';
+    } else if (state === 'fallback') {
+        pill.classList.add('ws-fallback');
+        label.textContent = 'POLLING';
+        pill.title = 'WebSocket unavailable — falling back to 2s HTTP polling (reconnecting...)';
+    } else {
+        pill.classList.add('ws-connecting');
+        label.textContent = 'CONNECTING';
+        pill.title = 'Connecting to WebSocket telemetry stream...';
+    }
+}
+
+function buildTelemetryWsUrl(wsPort) {
+    const proto = (typeof window !== 'undefined' && window.location && window.location.protocol === 'https:') ? 'wss:' : 'ws:';
+    const host = (typeof window !== 'undefined' && window.location && window.location.hostname) ? window.location.hostname : 'localhost';
+    const port = wsPort || 28002;
+    const base = `${proto}//${host}:${port}`;
+    const apiKey = getStoredApiKey();
+    return apiKey ? `${base}?token=${encodeURIComponent(apiKey)}` : base;
+}
+
+function startHttpFallbackPolling() {
+    if (appState.httpPollIntervalId) return;
+    appState.httpPollIntervalId = setInterval(() => {
+        if (!appState.wsConnected) {
+            fetchSystemState(false);
+        }
+    }, 2000);
+}
+
+function stopHttpFallbackPolling() {
+    if (appState.httpPollIntervalId) {
+        clearInterval(appState.httpPollIntervalId);
+        appState.httpPollIntervalId = null;
+    }
+}
+
+function disconnectTelemetryWS() {
+    appState.wsManualClose = true;
+    if (appState.wsReconnectTimer) {
+        clearTimeout(appState.wsReconnectTimer);
+        appState.wsReconnectTimer = null;
+    }
+    if (appState.ws) {
+        try {
+            appState.ws.close();
+        } catch (e) { /* ignore */ }
+        appState.ws = null;
+    }
+    appState.wsConnected = false;
+}
+
+function connectTelemetryWS() {
+    if (typeof WebSocket === 'undefined') {
+        updateWsStatusPill('fallback');
+        startHttpFallbackPolling();
+        return;
+    }
+    appState.wsManualClose = false;
+    if (appState.wsReconnectTimer) {
+        clearTimeout(appState.wsReconnectTimer);
+        appState.wsReconnectTimer = null;
+    }
+    if (appState.ws && (appState.ws.readyState === WebSocket.OPEN || appState.ws.readyState === WebSocket.CONNECTING)) {
+        return;
+    }
+
+    updateWsStatusPill(appState.httpPollIntervalId ? 'fallback' : 'connecting');
+    const url = buildTelemetryWsUrl(appState.wsPort);
+    let ws;
+    try {
+        ws = new WebSocket(url);
+    } catch (e) {
+        updateWsStatusPill('fallback');
+        startHttpFallbackPolling();
+        return;
+    }
+    appState.ws = ws;
+
+    ws.addEventListener('open', () => {
+        if (appState.ws !== ws) return;
+        appState.wsConnected = true;
+        appState.wsReconnectDelay = 2000;
+        stopHttpFallbackPolling();
+        updateWsStatusPill('live');
+    });
+
+    ws.addEventListener('message', (event) => {
+        if (appState.ws !== ws) return;
+        let msg;
+        try {
+            msg = JSON.parse(event.data);
+        } catch (e) {
+            return;
+        }
+        if (!msg || typeof msg !== 'object') return;
+
+        if (msg.type === 'telemetry') {
+            applySystemSnapshot({
+                models: msg.status && Array.isArray(msg.status.models) ? msg.status.models : undefined,
+                host: msg.host,
+                gpus: msg.gpu,
+                mode: msg.status ? msg.status.mode : undefined,
+            }, false);
+        } else if (msg.type === 'state') {
+            if (msg.reason === 'idle_unload' && Array.isArray(msg.unloaded) && msg.unloaded.length > 0) {
+                showToast(`Idle unload: ${msg.unloaded.join(', ')}`, 'info');
+            }
+            fetchSystemState(false);
+        } else if (msg.type === 'benchmark') {
+            if (msg.status === 'complete' && msg.result && msg.model) {
+                const target = appState.models.find(m => m.id === msg.model);
+                if (target) {
+                    target.lastBenchmark = msg.result;
+                    updateModelCardDOM(target);
+                }
+                if (appState.activeBenchmarkModel === msg.model) {
+                    renderBenchmarkMetrics(msg.result);
+                    loadBenchmarkHistory(msg.model);
+                }
+            }
+        }
+    });
+
+    ws.addEventListener('close', (event) => {
+        if (appState.ws === ws) {
+            appState.ws = null;
+        }
+        appState.wsConnected = false;
+        if (appState.wsManualClose) return;
+
+        if (event && event.code === 4401) {
+            updateWsStatusPill('fallback');
+            if (!appState.authModalOpen) {
+                appState.authModalOpen = true;
+                openModal('api-key-overlay');
+                const input = document.getElementById('api-key-input');
+                if (input) input.focus();
+            }
+            return;
+        }
+
+        updateWsStatusPill('fallback');
+        startHttpFallbackPolling();
+        const delay = appState.wsReconnectDelay;
+        appState.wsReconnectDelay = Math.min(appState.wsReconnectDelay * 2, 30000);
+        appState.wsReconnectTimer = setTimeout(() => {
+            appState.wsReconnectTimer = null;
+            connectTelemetryWS();
+        }, delay);
+    });
+
+    ws.addEventListener('error', () => {
+        // close event will handle fallback & reconnect
+    });
+}
+
+function applySystemSnapshot({ models, host, gpus, mode }, forceRender = false) {
+    if (Array.isArray(models)) appState.models = models;
+    if (host && typeof host === 'object') appState.host = host;
+    if (gpus && typeof gpus === 'object') appState.gpus = gpus;
+    if (mode) {
+        appState.serverMode = mode;
+        syncModeToggleUI(mode);
+    }
+    renderDashboard(forceRender);
+    updateChatModelDropdown();
+    appState.isInitialized = true;
+}
+
 // REST API calls
 async function fetchSystemState(forceRender = false) {
+    if (!forceRender && appState.fetchInFlight) return;
+    const seq = ++appState.fetchSeq;
+    appState.fetchInFlight = true;
     try {
-        // Fetch model status and host stats
-        const statusRes = await fetch('/api/status');
-        if (!statusRes.ok) throw new Error('API server returned error');
+        const statusRes = await apiFetch('/api/status');
+        if (!statusRes.ok) throw new Error(`API server returned ${statusRes.status}`);
         const statusData = await statusRes.json();
 
-        appState.models = statusData.models;
-        appState.host = statusData.host;
-
-        // Fetch GPU stats
-        const gpuRes = await fetch('/api/gpu');
-        if (gpuRes.ok) {
-            const gpuData = await gpuRes.json();
-            appState.gpus = gpuData;
-        }
-
-        // Fetch server mode (single_port vs multi_port)
+        let gpuData = null;
         try {
-            const configRes = await fetch('/api/config');
+            const gpuRes = await apiFetch('/api/gpu');
+            if (gpuRes.ok) gpuData = await gpuRes.json();
+        } catch (e) { /* keep existing */ }
+
+        let serverMode = statusData.mode || appState.serverMode;
+        try {
+            const configRes = await apiFetch('/api/config');
             if (configRes.ok) {
                 const configData = await configRes.json();
-                appState.serverMode = configData.mode || 'single_port';
+                serverMode = configData.mode || serverMode;
+                if (configData.wsPort) appState.wsPort = configData.wsPort;
             }
-        } catch (e) {
-            // Config fetch failed, keep existing mode
-        }
+        } catch (e) { /* keep existing */ }
 
-        renderDashboard(forceRender);
-        updateChatModelDropdown();
-        appState.isInitialized = true;
+        if (seq !== appState.fetchSeq) return;
+
+        applySystemSnapshot({
+            models: Array.isArray(statusData.models) ? statusData.models : [],
+            host: statusData.host || {},
+            gpus: gpuData || appState.gpus,
+            mode: serverMode,
+        }, forceRender);
     } catch (err) {
         console.error('Failed to sync system status:', err);
+    } finally {
+        if (seq === appState.fetchSeq) {
+            appState.fetchInFlight = false;
+        }
     }
 }
 
@@ -974,18 +1354,30 @@ function renderDashboard(forceRender = false) {
     // 3. GPU Telemetry — dynamic tiles
     renderGpuTiles(appState.gpus);
 
-    // 3. Unified Grid List (build once if forced or not initialized, then update nodes)
+    // 4. Unified Grid List (render real status immediately on forceRender, sync additions/removals incrementally)
     const grid = document.getElementById('models-grid');
+    if (!grid) return;
 
     if (forceRender || !appState.isInitialized || grid.children.length === 0) {
         grid.innerHTML = '';
         appState.models.forEach(model => {
             const card = createModelCardDOM(model);
             grid.appendChild(card);
+            updateModelCardDOM(model);
         });
     } else {
-        // Update nodes selectively to prevent flickering
+        const currentIds = new Set(appState.models.map(m => m.id));
+        Array.from(grid.children).forEach(el => {
+            const id = el.dataset.modelId || (el.id.startsWith('card-') ? el.id.slice(5) : null);
+            if (id && !currentIds.has(id)) {
+                el.remove();
+            }
+        });
         appState.models.forEach(model => {
+            if (!document.getElementById(`card-${model.id}`)) {
+                const card = createModelCardDOM(model);
+                grid.appendChild(card);
+            }
             updateModelCardDOM(model);
         });
     }
@@ -1031,7 +1423,7 @@ function updateCpuTile(host) {
 
     if (cpuTemp) {
         const temp = host.cpu_temp;
-        if (temp !== undefined && temp !== null) {
+        if (temp !== undefined && temp !== null && temp > 0) {
             cpuTemp.textContent = `${temp.toFixed(0)}°C`;
         } else {
             cpuTemp.textContent = '--°C';
@@ -1039,8 +1431,10 @@ function updateCpuTile(host) {
     }
 
     // Update CPU model name from host
-    if (cpuModel && host.cpu_model) {
-        cpuModel.textContent = host.cpu_model;
+    if (host.cpu_model) {
+        if (cpuModel) cpuModel.textContent = host.cpu_model;
+        const cpuModelSubtitle = document.getElementById('cpu-model-subtitle');
+        if (cpuModelSubtitle) cpuModelSubtitle.textContent = host.cpu_model;
     }
 }
 
@@ -1148,7 +1542,7 @@ function updateSingleGpuTile(tile, gpu) {
         if (m.status !== 'running') return false;
         const gpuUpper = (m.gpu || '').toUpperCase();
         if (isNvidia) return gpuUpper.includes('NVIDIA') || gpuUpper.includes('CUDA');
-        return gpuUpper.includes('AMD') || gpuUpper.includes('ROCm');
+        return gpuUpper.includes('AMD') || gpuUpper.includes('ROCM');
     });
 
     const gpuName = data.name || (isNvidia ? 'NVIDIA GPU' : 'AMD GPU');
@@ -1177,7 +1571,7 @@ function updateSingleGpuTile(tile, gpu) {
                 <div class="tile-icon"><i class="fa-solid fa-microchip" style="${isNvidia ? 'color: var(--nvidia-neon)' : ''}"></i></div>
                 <span class="tile-title">${brandLabel}</span>
             </div>
-            <span class="tile-badge" style="color: ${statusColor}; border-color: ${runningModel ? (isNvidia ? 'rgba(118,185,0,0.3)' : 'rgba(0,243,255,0.3)') : 'var(--glass-border)'};">${statusText}</span>
+            <span class="tile-badge" style="color: ${statusColor}; border-color: ${runningModel ? (isNvidia ? 'rgba(118,185,0,0.3)' : 'rgba(0,243,255,0.3)') : 'var(--glass-border)'};">${escapeHtml(statusText)}</span>
         </div>
         <div class="tile-body">
             <div class="circular-gauge">
@@ -1186,7 +1580,7 @@ function updateSingleGpuTile(tile, gpu) {
                 <div class="gauge-center">
                     <span class="gauge-value">${util.toFixed(0)}</span>
                     <span class="gauge-unit">UTIL</span>
-                    <span class="gauge-subtitle">${shortName}</span>
+                    <span class="gauge-subtitle">${escapeHtml(shortName)}</span>
                 </div>
             </div>
             <div class="tile-details">
@@ -1228,7 +1622,7 @@ function updateGpuCard(prefix, gpuData) {
         if (m.status !== 'running') return false;
         const gpuUpper = (m.gpu || '').toUpperCase();
         if (prefix === 'nvidia') return gpuUpper.includes('NVIDIA') || gpuUpper.includes('CUDA') || gpuUpper.includes('GPU');
-        if (prefix === 'amd') return gpuUpper.includes('AMD') || gpuUpper.includes('ROCm') || gpuUpper.includes('GPU');
+        if (prefix === 'amd') return gpuUpper.includes('AMD') || gpuUpper.includes('ROCM') || gpuUpper.includes('GPU');
         return false;
     });
     if (activeText) {
@@ -1290,8 +1684,11 @@ function formatTokensShort(n) {
 }
 
 function createModelCardDOM(model) {
+    const safeId = escapeHtml(model.id);
+    const effPort = model.effectivePort || model.port;
     const card = document.createElement('div');
     card.id = `card-${model.id}`;
+    card.dataset.modelId = model.id;
 
     // Determine card layout and classes (case-insensitive)
     const isDualGpu = (model.gpu || '').toLowerCase().includes('dual') || (model.gpu || '').toLowerCase().includes('nvidia');
@@ -1327,17 +1724,21 @@ function createModelCardDOM(model) {
         hwIcon = 'fa-solid fa-microchip';
     }
 
-    // Construct display command
-    const binary = "./build/bin/llama-server";
-    const deviceStr = isDualGpu ? "ROCm0,Vulkan2" : "ROCm0";
-    const modelArg = `~/models/${model.filename}`;
+    // Construct accurate display command from actual model config
+    const binary = model.binaryPath || "llama-server";
+    const deviceStr = (Array.isArray(model.devices) && model.devices.length > 0)
+        ? model.devices.join(',')
+        : 'CPU0';
+    const modelArg = `~/models/${model.filename || ''}`;
     const mmprojArg = model.mmproj ? ` \\\n  --mmproj ~/models/${model.mmproj}` : '';
-    const extraArgs = isDualGpu ? "--ctx-size 8192 -np 1" : "-ngl 99 --ctx-size 65536";
-    let extraArgsStr = extraArgs;
+    const nglVal = model.nGpuLayers ?? 99;
+    const ctxVal = model.ctxSize ?? 16384;
+    const npVal = model.nParallel ?? 1;
+    let extraArgsStr = `-ngl ${nglVal} --ctx-size ${ctxVal} -np ${npVal}`;
     if (model.extraArgs && model.extraArgs.length > 0) {
         extraArgsStr += ` \\\n  ${model.extraArgs.join(' ')}`;
     }
-    const displayCmd = `${binary} \\\n  --model ${modelArg}${mmprojArg} \\\n  --device ${deviceStr} \\\n  ${extraArgsStr} \\\n  --port ${model.port}`;
+    const displayCmd = `${binary} \\\n  --model ${modelArg}${mmprojArg} \\\n  --device ${deviceStr} \\\n  ${extraArgsStr} \\\n  --port ${effPort}`;
 
     const ctxBadge = model.ctxSize ? `<span class="meta-badge ctx-badge" title="Context Size"><i class="fa-solid fa-brain"></i> ${Math.round(model.ctxSize >= 1024 ? model.ctxSize / 1024 : model.ctxSize)}${model.ctxSize >= 1024 ? 'k' : ''} ctx</span>` : '';
 
@@ -1346,15 +1747,15 @@ function createModelCardDOM(model) {
             <div class="model-name-wrapper">
                 <span class="model-name">${escapeHtml(model.name)}</span>
                 <div class="model-id-endpoint-row">
-                    <span class="model-id-badge" onclick="copyModelId(event, '${escapeHtml(model.id)}')" title="Click to copy Model ID for API requests (OpenAI/v1)">
-                        <i class="fa-solid fa-fingerprint"></i> <span class="id-text">${escapeHtml(model.id)}</span> <i class="fa-regular fa-copy copy-icon"></i>
+                    <span class="model-id-badge" title="Click to copy Model ID for API requests (OpenAI/v1)">
+                        <i class="fa-solid fa-fingerprint"></i> <span class="id-text">${safeId}</span> <i class="fa-regular fa-copy copy-icon"></i>
                     </span>
-                    <span class="model-endpoint-badge" onclick="copyEndpoint(event, '${escapeHtml(model.endpoint)}')" title="Click to copy endpoint URL">
+                    <span class="model-endpoint-badge" title="Click to copy endpoint URL">
                         <i class="fa-solid fa-link"></i> ${escapeHtml(model.endpoint)}
                     </span>
                 </div>
             </div>
-            <span class="model-status-pill status-stopped" id="status-${model.id}">
+            <span class="model-status-pill status-stopped" id="status-${safeId}">
                 <i class="fa-solid fa-circle"></i> STOPPED
             </span>
         </div>
@@ -1365,73 +1766,108 @@ function createModelCardDOM(model) {
                 <i class="${hwIcon}"></i> ${escapeHtml(hwLabel)}
             </span>
             ${ctxBadge}
+            <span class="meta-badge bench-badge" id="bench-badge-${safeId}" style="display: none;" title="Latest benchmark (click for details)"></span>
         </div>
         
         <div class="model-desc">${escapeHtml(model.desc)}</div>
 
-        <div class="model-command-inspector" id="cmdwrap-${model.id}">
-            <button class="cmd-inspect-btn" type="button" onclick="toggleCommandInspector('${escapeHtml(model.id)}', this)" aria-expanded="false">
+        <div class="model-command-inspector" id="cmdwrap-${safeId}">
+            <button class="cmd-inspect-btn" type="button" aria-expanded="false">
                 <i class="fa-solid fa-chevron-right cmd-chevron"></i>
                 <i class="fa-solid fa-terminal"></i> INSPECT COMMAND
-                <span class="cmd-port-chip">:port ${model.port}</span>
+                <span class="cmd-port-chip">:port ${escapeHtml(effPort)}</span>
             </button>
-            <div class="model-command-preview" id="cmd-${model.id}" title="Execution command" style="display: none;">
+            <div class="model-command-preview" id="cmd-${safeId}" title="Execution command" style="display: none;">
                 ${escapeHtml(displayCmd)}
             </div>
         </div>
 
-        <div class="model-process-stats" id="stats-${model.id}" style="display: none;">
+        <div class="model-process-stats" id="stats-${safeId}" style="display: none;">
             <div class="stat-box">
                 <span class="stat-label">PID</span>
-                <span class="stat-value" id="pid-${model.id}">--</span>
+                <span class="stat-value" id="pid-${safeId}">--</span>
             </div>
             <div class="stat-box">
                 <span class="stat-label">CPU</span>
-                <span class="stat-value" id="cpu-${model.id}">--</span>
+                <span class="stat-value" id="cpu-${safeId}">--</span>
             </div>
             <div class="stat-box">
                 <span class="stat-label">Memory</span>
-                <span class="stat-value" id="mem-${model.id}">--</span>
+                <span class="stat-value" id="mem-${safeId}">--</span>
             </div>
             <div class="stat-box stat-box-ctx">
                 <span class="stat-label">Context</span>
-                <span class="stat-value" id="ctx-${model.id}" title="Current context tokens / total context window">--</span>
+                <span class="stat-value" id="ctx-${safeId}" title="Current context tokens / total context window">--</span>
             </div>
         </div>
 
-        <div class="context-bar-wrap" id="ctx-wrap-${model.id}" style="display: none;">
+        <div class="context-bar-wrap" id="ctx-wrap-${safeId}" style="display: none;">
             <div class="context-bar-header">
                 <span class="context-bar-label"><i class="fa-solid fa-brain"></i> CURRENT CONTEXT</span>
-                <span class="context-bar-text" id="ctx-text-${model.id}">0 / 0 tokens (0%)</span>
+                <span class="context-bar-text" id="ctx-text-${safeId}">0 / 0 tokens (0%)</span>
             </div>
             <div class="context-bar-track">
-                <div class="context-bar-fill" id="ctx-fill-${model.id}" style="width: 0%;"></div>
+                <div class="context-bar-fill" id="ctx-fill-${safeId}" style="width: 0%;"></div>
             </div>
         </div>
 
-        <div class="gpu-details-row" id="uptime-row-${model.id}" style="display: none;">
+        <div class="gpu-details-row" id="uptime-row-${safeId}" style="display: none;">
             <span>PROCESS UPTIME</span>
-            <span id="uptime-${model.id}" class="telemetry-highlight">00:00</span>
+            <span id="uptime-${safeId}" class="telemetry-highlight">00:00</span>
         </div>
 
         <div class="model-card-actions">
-            <button class="btn btn-secondary btn-config" onclick="openModelEditConfig('${escapeHtml(model.id)}')" title="Edit model configuration">
+            <button class="btn btn-secondary btn-config" title="Edit model configuration">
                 <i class="fa-solid fa-gear"></i> CONFIG
             </button>
-            <button class="btn btn-secondary btn-logs" onclick="openConsole('${escapeHtml(model.id)}')" title="View runtime logs">
+            <button class="btn btn-secondary btn-logs" title="View runtime logs">
                 <i class="fa-solid fa-terminal"></i> LOGS
             </button>
-            <button class="btn btn-secondary btn-chat" id="btn-chat-${model.id}" onclick="launchPlaygroundForModel('${escapeHtml(model.id)}')" title="Test model in Chat Playground" style="display: none;">
+            <button class="btn btn-secondary btn-bench" title="Run speed & VRAM benchmark">
+                <i class="fa-solid fa-gauge-high"></i>
+            </button>
+            <button class="btn btn-secondary btn-chat" id="btn-chat-${safeId}" title="Test model in Chat Playground" style="display: none;">
                 <i class="fa-solid fa-comments"></i> CHAT
             </button>
-            <button class="btn btn-secondary btn-delete" onclick="promptRemoveModel('${escapeHtml(model.id)}', '${escapeHtml(model.name || model.id)}', '${escapeHtml(model.filename || '')}')" title="Remove model">
+            <button class="btn btn-secondary btn-delete" title="Remove model">
                 <i class="fa-solid fa-trash-can"></i>
             </button>
-            <button class="btn btn-start" id="btn-toggle-${model.id}" onclick="toggleModel('${escapeHtml(model.id)}')">
+            <button class="btn btn-start" id="btn-toggle-${safeId}">
                 <i class="fa-solid fa-play"></i> START SERVER
             </button>
         </div>
     `;
+
+    // Bind event listeners directly (avoids JS string-injection XSS & apostrophe SyntaxErrors)
+    const idBadge = card.querySelector('.model-id-badge');
+    if (idBadge) idBadge.addEventListener('click', (e) => copyModelId(e, model.id));
+
+    const epBadge = card.querySelector('.model-endpoint-badge');
+    if (epBadge) epBadge.addEventListener('click', (e) => copyEndpoint(e, model.endpoint));
+
+    const inspectBtn = card.querySelector('.cmd-inspect-btn');
+    if (inspectBtn) inspectBtn.addEventListener('click', () => toggleCommandInspector(model.id, inspectBtn));
+
+    const cfgBtn = card.querySelector('.btn-config');
+    if (cfgBtn) cfgBtn.addEventListener('click', () => openModelEditConfig(model.id));
+
+    const logsBtn = card.querySelector('.btn-logs');
+    if (logsBtn) logsBtn.addEventListener('click', () => openConsole(model.id));
+
+    const benchBtn = card.querySelector('.btn-bench');
+    if (benchBtn) benchBtn.addEventListener('click', () => openBenchmarkModal(model.id));
+
+    const benchBadge = card.querySelector('.bench-badge');
+    if (benchBadge) benchBadge.addEventListener('click', () => openBenchmarkModal(model.id));
+
+    const chatBtn = card.querySelector('.btn-chat');
+    if (chatBtn) chatBtn.addEventListener('click', () => launchPlaygroundForModel(model.id));
+
+    const delBtn = card.querySelector('.btn-delete');
+    if (delBtn) delBtn.addEventListener('click', () => promptRemoveModel(model.id, model.name || model.id, model.filename || ''));
+
+    const toggleBtn = card.querySelector('.btn-start');
+    if (toggleBtn) toggleBtn.addEventListener('click', () => toggleModel(model.id));
 
     return card;
 }
@@ -1455,6 +1891,25 @@ function updateModelCardDOM(model) {
     const ctxFill = document.getElementById(`ctx-fill-${model.id}`);
     const toggleBtn = document.getElementById(`btn-toggle-${model.id}`);
     const chatBtn = document.getElementById(`btn-chat-${model.id}`);
+
+    // Update benchmark badge regardless of running/stopped state
+    const benchBadge = document.getElementById(`bench-badge-${model.id}`);
+    if (benchBadge) {
+        const b = model.lastBenchmark;
+        if (b && typeof b.decode_tps === 'number') {
+            benchBadge.style.display = 'inline-flex';
+            benchBadge.innerHTML = `<i class="fa-solid fa-gauge-high"></i> ${b.decode_tps.toFixed(1)} tok/s`;
+            const vramGb = b.peak_vram_mib > 0 ? ` | Peak VRAM: ${(b.peak_vram_mib / 1024).toFixed(1)} GB` : '';
+            benchBadge.title = `Decode: ${b.decode_tps.toFixed(1)} tok/s | Prefill: ${(b.prefill_tps || 0).toFixed(1)} tok/s | TTFT: ${(b.ttft_ms || 0).toFixed(0)} ms${vramGb} (click for details)`;
+        } else {
+            benchBadge.style.display = 'none';
+        }
+    }
+
+    // Do not clobber in-flight DEPLOYING.../STOPPING... UI state on background polls
+    if (appState.togglingModels && appState.togglingModels.has(model.id)) {
+        return;
+    }
 
     // Single port mode logic: only one model can run at a time
     const isSinglePort = appState.serverMode === 'single_port';
@@ -1569,34 +2024,100 @@ function toggleCommandInspector(modelId, btn) {
         btn.classList.toggle('expanded', nowExpanded);
     }
 }
+function fallbackCopyTextToClipboard(text) {
+    const textarea = document.createElement('textarea');
+    textarea.value = text;
+    textarea.setAttribute('readonly', '');
+    textarea.setAttribute('aria-hidden', 'true');
+    textarea.style.position = 'fixed';
+    textarea.style.top = '-9999px';
+    textarea.style.left = '-9999px';
+    textarea.style.opacity = '0';
+
+    const selection = typeof document.getSelection === 'function' ? document.getSelection() : null;
+    const savedRange = selection && selection.rangeCount > 0 ? selection.getRangeAt(0) : null;
+
+    document.body.appendChild(textarea);
+    try {
+        if (typeof textarea.focus === 'function') textarea.focus();
+        textarea.select();
+        textarea.setSelectionRange(0, textarea.value.length);
+        const copied = document.execCommand('copy');
+        if (!copied) {
+            throw new Error('execCommand("copy") returned false');
+        }
+    } finally {
+        if (textarea.parentNode) {
+            textarea.parentNode.removeChild(textarea);
+        }
+        if (selection && savedRange) {
+            selection.removeAllRanges();
+            selection.addRange(savedRange);
+        }
+    }
+}
+
+function copyTextToClipboard(text) {
+    if (
+        typeof navigator !== 'undefined' &&
+        navigator.clipboard &&
+        typeof navigator.clipboard.writeText === 'function' &&
+        (typeof window === 'undefined' || window.isSecureContext !== false)
+    ) {
+        return navigator.clipboard.writeText(text).catch(() => {
+            fallbackCopyTextToClipboard(text);
+        });
+    }
+    try {
+        fallbackCopyTextToClipboard(text);
+        return Promise.resolve();
+    } catch (err) {
+        return Promise.reject(err);
+    }
+}
+
 function copyEndpoint(e, endpoint) {
     e.stopPropagation();
     const badge = e.target.closest('.model-endpoint-badge');
-    if (!badge) return;
-    navigator.clipboard.writeText(endpoint).then(() => {
+    if (!badge || badge.dataset.copying) return;
+    copyTextToClipboard(endpoint).then(() => {
+        if (badge.dataset.copying) return;
+        badge.dataset.copying = 'true';
         // Simple micro glow-toast
         const oldHtml = badge.innerHTML;
         badge.innerHTML = '<i class="fa-solid fa-check" style="color: var(--status-online);"></i> COPIED!';
         setTimeout(() => {
             badge.innerHTML = oldHtml;
+            delete badge.dataset.copying;
         }, 1200);
+    }).catch(err => {
+        console.error('Failed to copy endpoint:', err);
+        if (typeof showToast === 'function') {
+            showToast('Failed to copy endpoint to clipboard', 'error');
+        }
     });
 }
 
 function copyModelId(e, modelId) {
     e.stopPropagation();
     const badge = e.target.closest('.model-id-badge');
-    if (!badge) return;
-    navigator.clipboard.writeText(modelId).then(() => {
+    if (!badge || badge.dataset.copying) return;
+    copyTextToClipboard(modelId).then(() => {
+        if (badge.dataset.copying) return;
+        badge.dataset.copying = 'true';
         const oldHtml = badge.innerHTML;
         badge.innerHTML = '<i class="fa-solid fa-check" style="color: var(--status-online);"></i> COPIED ID!';
         badge.classList.add('copied');
         setTimeout(() => {
             badge.innerHTML = oldHtml;
             badge.classList.remove('copied');
+            delete badge.dataset.copying;
         }, 1200);
     }).catch(err => {
         console.error('Failed to copy model ID:', err);
+        if (typeof showToast === 'function') {
+            showToast('Failed to copy model ID to clipboard', 'error');
+        }
     });
 }
 
@@ -1659,79 +2180,85 @@ async function toggleModel(modelId) {
 async function executeModelToggle(modelId) {
     const model = appState.models.find(m => m.id === modelId);
     if (!model) return;
+    if (appState.togglingModels.has(modelId)) return;
 
     const toggleBtn = document.getElementById(`btn-toggle-${modelId}`);
     const statusPill = document.getElementById(`status-${modelId}`);
+    appState.togglingModels.add(modelId);
 
-    if (model.status === 'stopped') {
-        // Start process
-        toggleBtn.disabled = true;
-        statusPill.className = 'model-status-pill status-loading';
-        statusPill.innerHTML = '<i class="fa-solid fa-spinner"></i> DEPLOYING...';
+    try {
+        if (model.status === 'stopped') {
+            if (toggleBtn) toggleBtn.disabled = true;
+            if (statusPill) {
+                statusPill.className = 'model-status-pill status-loading';
+                statusPill.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> DEPLOYING...';
+            }
 
-        try {
-            const res = await fetch('/api/start', {
+            const res = await apiFetch('/api/start', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ model: modelId })
             });
+            const data = await res.json().catch(() => ({}));
 
             if (!res.ok) {
-                throw new Error(`Failed to start: ${res.statusText}`);
+                throw new Error(data.error || data.message || `Failed to start (${res.status})`);
             }
 
-            await res.json();
-
-            // Open console on successful start
+            if (Array.isArray(data.warnings) && data.warnings.length > 0) {
+                showToast(data.warnings[0], 'info');
+            }
             openConsole(modelId);
-        } catch (err) {
-            toggleBtn.disabled = false;
-            statusPill.className = 'model-status-pill';
-            statusPill.innerHTML = '<i class="fa-solid fa-circle-xmark"></i> FAILED';
-            console.error('Start failed:', err);
-            return;
-        }
-    } else if (model.status === 'running') {
-        // Stop process
-        toggleBtn.disabled = true;
-        statusPill.className = 'model-status-pill status-loading';
-        statusPill.innerHTML = '<i class="fa-solid fa-spinner"></i> STOPPING...';
+        } else if (model.status === 'running') {
+            if (toggleBtn) toggleBtn.disabled = true;
+            if (statusPill) {
+                statusPill.className = 'model-status-pill status-loading';
+                statusPill.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> STOPPING...';
+            }
 
-        try {
-            const res = await fetch('/api/stop', {
+            const res = await apiFetch('/api/stop', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ model: modelId })
             });
+            const data = await res.json().catch(() => ({}));
 
             if (!res.ok) {
-                throw new Error(`Failed to stop: ${res.statusText}`);
+                throw new Error(data.error || data.message || `Failed to stop (${res.status})`);
             }
 
-            await res.json();
             model.status = 'stopped';
-            statusPill.className = 'model-status-pill';
-            statusPill.innerHTML = '<i class="fa-solid fa-circle-xmark"></i> STOPPED';
-        } catch (err) {
-            toggleBtn.disabled = false;
+            if (statusPill) {
+                statusPill.className = 'model-status-pill status-stopped';
+                statusPill.innerHTML = '<i class="fa-solid fa-circle"></i> STOPPED';
+            }
+        }
+    } catch (err) {
+        if (statusPill) {
             statusPill.className = 'model-status-pill';
             statusPill.innerHTML = '<i class="fa-solid fa-circle-xmark"></i> FAILED';
-            console.error('Stop failed:', err);
-            return;
         }
+        showToast(err.message || 'Operation failed', 'error');
+        console.error('Model toggle failed:', err);
+    } finally {
+        appState.togglingModels.delete(modelId);
+        await fetchSystemState(false);
     }
-
-    toggleBtn.disabled = false;
 }
 
 /**
  * Open the console/drawer for a model's logs
  */
 function openConsole(modelId) {
+    if (appState.logPollIntervalId) {
+        clearInterval(appState.logPollIntervalId);
+        appState.logPollIntervalId = null;
+    }
+
     appState.activeLogModel = modelId;
     const model = appState.models.find(m => m.id === modelId);
 
-    const modelLabel = document.getElementById('console-model-label');
+    const modelLabel = document.getElementById('current-log-model') || document.getElementById('console-model-label');
     const drawer = document.getElementById('logs-drawer');
     const content = document.getElementById('console-content');
 
@@ -1739,24 +2266,16 @@ function openConsole(modelId) {
         modelLabel.textContent = model ? model.name.toUpperCase() : modelId.toUpperCase();
     }
 
-    // Show drawer
-    if (drawer) {
-        drawer.classList.add('open');
-    }
-    if (content) {
-        content.textContent = 'Opening console socket connection...';
-    }
+    if (drawer) drawer.classList.add('open');
+    if (content) content.textContent = 'Opening console log stream...';
 
-    // Poll logs immediately
     pollLogs();
-
-    // Start continuous log polling (every 1.5 seconds)
     appState.logPollIntervalId = setInterval(pollLogs, 1500);
 }
 
 function closeConsole() {
     const drawer = document.getElementById('logs-drawer');
-    drawer.classList.remove('open');
+    if (drawer) drawer.classList.remove('open');
 
     if (appState.logPollIntervalId) {
         clearInterval(appState.logPollIntervalId);
@@ -1766,20 +2285,21 @@ function closeConsole() {
 }
 
 async function pollLogs() {
-    if (!appState.activeLogModel) return;
+    const requestedModel = appState.activeLogModel;
+    if (!requestedModel) return;
 
     try {
-        const res = await fetch(`/api/logs?model=${escapeHtml(appState.activeLogModel)}&lines=150`);
+        const res = await apiFetch(`/api/logs?model=${encodeURIComponent(requestedModel)}&lines=150`);
         if (!res.ok) throw new Error('Log read failure');
         const data = await res.json();
 
+        // Drop stale responses if user switched models or closed drawer mid-flight
+        if (appState.activeLogModel !== requestedModel) return;
+
         const content = document.getElementById('console-content');
         const body = document.getElementById('console-body');
-
-        content.textContent = data.logs || 'Server log is empty.';
-
-        // Auto-scroll to bottom on each poll
-        body.scrollTop = body.scrollHeight;
+        if (content) content.textContent = data.logs || 'Server log is empty.';
+        if (body) body.scrollTop = body.scrollHeight;
     } catch (err) {
         console.error('Logs polling error:', err);
     }
@@ -1812,20 +2332,35 @@ function updateChatModelDropdown() {
         select.appendChild(opt);
     });
 
-    // Restore previous selection if still running
+    // Restore previous selection if still running; only call handleChatModelChange when changed
     if (runningModels.some(m => m.id === previousSelection)) {
         select.value = previousSelection;
-    } else if (select.value === '' && runningModels.length > 0) {
-        // Automatically select the first running model to be helpful!
+    } else if (runningModels.length > 0) {
         select.value = runningModels[0].id;
-        handleChatModelChange();
-    } else if (runningModels.length === 0) {
+        if (appState.chatModelId !== runningModels[0].id) {
+            handleChatModelChange();
+        }
+    } else {
         select.value = '';
-        handleChatModelChange();
+        if (appState.chatModelId !== null) {
+            handleChatModelChange();
+        }
     }
 }
 
+function stripThinkingTags(text) {
+    if (!text) return '';
+    return String(text)
+        .replace(/<thinking>[\s\S]*?<\/thinking>/g, '')
+        .replace(/<thinking>[\s\S]*$/g, '');
+}
+
 function handleChatModelChange() {
+    if (appState.chatAbortController) {
+        appState.chatAbortController.abort();
+        appState.chatAbortController = null;
+    }
+
     const select = document.getElementById('chat-model-select');
     const modelId = select.value;
 
@@ -1867,56 +2402,90 @@ async function handleSendChat() {
     const prompt = inputNode.value.trim();
     if (!prompt || !appState.chatModelId) return;
 
+    if (appState.chatAbortController) {
+        appState.chatAbortController.abort();
+    }
+    const controller = new AbortController();
+    appState.chatAbortController = controller;
+    const activeModelId = appState.chatModelId;
+
     inputNode.value = '';
     inputNode.disabled = true;
     document.getElementById('btn-send-chat').disabled = true;
 
-    const messagesContainer = document.getElementById('chat-messages');
-
     // 1. Add User bubble
     appendBubble('user', prompt);
     appState.chatHistory.push({ role: 'user', content: prompt });
+    const historyLengthBeforeReply = appState.chatHistory.length;
 
     // 2. Add Assistant streaming bubble
     const assistantId = 'stream-' + Date.now();
     appendStreamingBubble(assistantId);
 
-    // Scroll messages
     const body = document.getElementById('playground-body');
     body.scrollTop = body.scrollHeight;
 
-    const selectedModel = appState.models.find(m => m.id === appState.chatModelId);
+    const selectedModel = appState.models.find(m => m.id === activeModelId);
     if (!selectedModel) {
+        appState.chatHistory.pop();
         replaceStreamingBubbleWithError(assistantId, 'Selected model is no longer active.');
+        appState.chatAbortController = null;
         resetInputState();
         return;
     }
 
+    let fullReply = '';
+    let committed = false;
+    const contentEl = document.getElementById(`${assistantId}-content`);
+
+    const processLine = (line) => {
+        const trimmed = line.trim();
+        if (!trimmed || !trimmed.startsWith('data: ')) return false;
+        const dataStr = trimmed.slice(6);
+        if (dataStr === '[DONE]') return true;
+        try {
+            const json = JSON.parse(dataStr);
+            const delta = json.choices?.[0]?.delta?.content;
+            if (delta) {
+                fullReply += delta;
+                if (contentEl && appState.chatModelId === activeModelId) {
+                    contentEl.textContent = stripThinkingTags(fullReply);
+                    body.scrollTop = body.scrollHeight;
+                }
+            }
+        } catch (e) {
+            // Skip non-JSON SSE lines
+        }
+        return false;
+    };
+
     try {
-        // SSE streaming request to llama-server OpenAI endpoint
-        const response = await fetch(`${selectedModel.endpoint}/chat/completions`, {
+        // Use the same-origin gateway proxy so chat works on LAN HTTP, HTTPS, and single-port mode
+        const response = await apiFetch('/v1/chat/completions', {
             method: 'POST',
-            headers: {
-                'Content-Type': 'application/json'
-            },
+            headers: { 'Content-Type': 'application/json' },
+            signal: controller.signal,
             body: JSON.stringify({
+                model: selectedModel.id,
                 messages: appState.chatHistory,
-                temperature: 0.7,
-                max_tokens: 4096,
+                temperature: selectedModel.temperature ?? 0.7,
+                max_tokens: selectedModel.maxTokens ?? 4096,
                 stream: true
             })
         });
 
         if (!response.ok) {
-            throw new Error(`Inference fail (Code ${response.status})`);
+            let errText = `Inference fail (Code ${response.status})`;
+            try {
+                const errJson = await response.json();
+                errText = errJson?.error?.message || errJson?.error || errText;
+            } catch (e) { /* ignore */ }
+            throw new Error(errText);
         }
 
-        // Read SSE stream chunk by chunk
         const reader = response.body.getReader();
         const decoder = new TextDecoder('utf-8');
         let buffer = '';
-        let fullReply = '';
-        const contentEl = document.getElementById(`${assistantId}-content`);
 
         while (true) {
             const { done, value } = await reader.read();
@@ -1924,56 +2493,53 @@ async function handleSendChat() {
 
             buffer += decoder.decode(value, { stream: true });
             const lines = buffer.split('\n');
-            buffer = lines.pop(); // keep incomplete line in buffer
+            buffer = lines.pop();
 
             for (const line of lines) {
-                const trimmed = line.trim();
-                if (!trimmed || !trimmed.startsWith('data: ')) continue;
-
-                const dataStr = trimmed.slice(6); // remove 'data: ' prefix
-                if (dataStr === '[DONE]') {
-                    // Stream complete
-                    appState.chatHistory.push({ role: 'assistant', content: fullReply.replace(/<thinking>[\s\S]*?<\/thinking>/g, '') });
-                    const titleEl = document.getElementById(`${assistantId}-name`);
-                    if (titleEl) {
-                        titleEl.innerHTML = `<span class="chat-model-badge">${escapeHtml(selectedModel.name)}</span>`;
-                    }
-                    // Mark bubble as non-streaming
-                    contentEl.classList.remove('streaming');
-                    continue;
-                }
-
-                try {
-                    const json = JSON.parse(dataStr);
-                    const delta = json.choices?.[0]?.delta?.content;
-                    if (delta) {
-                        // Accumulate raw content (including thinking tags) for history
-                        fullReply += delta;
-
-                        // Strip DeepSeek thinking tags from visible output
-                        // llama.cpp with --reasoning-format deepseek outputs reasoning between <thinking> and </thinking>
-                        const visibleContent = delta.replace(/<thinking>[\s\S]*?<\/thinking>/g, '');
-
-                        if (contentEl) {
-                            contentEl.textContent = visibleContent;
-                            // Auto-scroll
-                            body.scrollTop = body.scrollHeight;
-                        }
-                    }
-                } catch (e) {
-                    // Skip non-JSON SSE lines
+                if (processLine(line)) {
+                    committed = true;
+                    break;
                 }
             }
+            if (committed) break;
         }
 
-        // Stream complete
+        // Process any trailing line without a newline
+        if (!committed && buffer.trim()) {
+            processLine(buffer);
+        }
+
+        // Commit assistant reply if still on the same model (even if stream closed without [DONE])
+        if (appState.chatModelId === activeModelId && fullReply) {
+            appState.chatHistory.push({
+                role: 'assistant',
+                content: stripThinkingTags(fullReply)
+            });
+        }
+        const titleEl = document.getElementById(`${assistantId}-name`);
+        if (titleEl) {
+            titleEl.innerHTML = `<span class="chat-model-badge">${escapeHtml(selectedModel.name)}</span>`;
+        }
         if (contentEl) contentEl.classList.remove('streaming');
 
     } catch (err) {
+        if (err && err.name === 'AbortError') {
+            if (contentEl) contentEl.classList.remove('streaming');
+            return;
+        }
+        // Remove orphaned user prompt if the turn failed before any reply was committed
+        if (appState.chatModelId === activeModelId && appState.chatHistory.length === historyLengthBeforeReply) {
+            appState.chatHistory.pop();
+        }
         console.error('Inference error:', err);
-        replaceStreamingBubbleWithError(assistantId, `Failed to obtain completion.\n\n${escapeHtml(err.message)}`);
+        replaceStreamingBubbleWithError(assistantId, `Failed to obtain completion.\n\n${err.message || String(err)}`);
     } finally {
-        resetInputState();
+        if (appState.chatAbortController === controller) {
+            appState.chatAbortController = null;
+        }
+        if (appState.chatModelId) {
+            resetInputState();
+        }
         body.scrollTop = body.scrollHeight;
     }
 }
@@ -2071,7 +2637,7 @@ function resetInputState() {
 
 function escapeHtml(text) {
     if (text === null || text === undefined) return "";
-    return text
+    return String(text)
         .replace(/&/g, "&amp;")
         .replace(/</g, "&lt;")
         .replace(/>/g, "&gt;")
@@ -2084,17 +2650,17 @@ function escapeHtml(text) {
  */
 async function handleExportModels() {
     try {
-        const response = await fetch('/api/models/export');
+        const response = await apiFetch('/api/models/export');
         if (!response.ok) throw new Error('Export failed');
         
         const data = await response.json();
         if (!data.success) {
-            showToast(data.message || 'Export failed', 'error');
+            showToast(data.error || data.message || 'Export failed', 'error');
             return;
         }
 
-        // Create download link for JSON file
-        const modelsJson = JSON.stringify(data.models, null, 2);
+        // Wrap in { models: ... } so exported files match /api/models/import
+        const modelsJson = JSON.stringify({ models: data.models }, null, 2);
         const blob = new Blob([modelsJson], { type: 'application/json' });
         const url = URL.createObjectURL(blob);
         
@@ -2121,7 +2687,7 @@ function handleImportFileSelect(event) {
     
     if (file) {
         if (selectedText) {
-            selectedText.textContent = `Selected: ${escapeHtml(file.name)}`;
+            selectedText.textContent = `Selected: ${file.name}`;
             selectedText.style.color = 'var(--text-primary)';
         }
         
@@ -2156,7 +2722,7 @@ async function handleImportModels() {
         }
 
         // Send to server for import
-        const response = await fetch('/api/models/import', {
+        const response = await apiFetch('/api/models/import', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ models: modelsData.models })
@@ -2184,7 +2750,7 @@ async function handleImportModels() {
             // Refresh system state
             await fetchSystemState(true);
         } else {
-            showToast(result.message || 'Import failed', 'error');
+            showToast(result.error || result.message || 'Import failed', 'error');
         }
     } catch (error) {
         if (error instanceof SyntaxError) {
@@ -2263,7 +2829,7 @@ async function loadRawConfig(notify = false) {
     const textarea = document.getElementById('config-editor-textarea');
     if (!textarea) return;
     try {
-        const response = await fetch('/api/config/raw');
+        const response = await apiFetch('/api/config/raw');
         const data = await response.json();
         if (data.success && typeof data.content === 'string') {
             textarea.value = data.content;
@@ -2338,7 +2904,7 @@ async function saveRawConfig() {
     }
 
     try {
-        const response = await fetch('/api/config/raw', {
+        const response = await apiFetch('/api/config/raw', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ content: textarea.value })
@@ -2406,11 +2972,11 @@ function promptRemoveModel(modelId, modelName, modelFilename) {
         activeWarning.style.display = isRunning ? 'flex' : 'none';
     }
 
+    if (fileCheckbox) fileCheckbox.checked = false;
     if (fileContainer) {
         if (modelFilename) {
             fileContainer.style.display = 'block';
             if (fileDisplay) fileDisplay.textContent = modelFilename;
-            if (fileCheckbox) fileCheckbox.checked = false;
         } else {
             fileContainer.style.display = 'none';
         }
@@ -2436,7 +3002,7 @@ async function handleConfirmDeleteModel() {
 
     try {
         const url = '/api/models?model=' + encodeURIComponent(modelId) + '&delete_file=' + deleteFile + '&force=true';
-        const response = await fetch(url, { method: 'DELETE' });
+        const response = await apiFetch(url, { method: 'DELETE' });
         const data = await response.json();
 
         if (response.ok && data.success) {
@@ -2467,6 +3033,168 @@ async function handleConfirmDeleteModel() {
         if (btnConfirm) {
             btnConfirm.disabled = false;
             btnConfirm.innerHTML = originalHtml;
+        }
+    }
+}
+
+// ─── Benchmark Runner Modal ───────────────────────────────────────────────
+
+function formatBenchmarkTime(ts) {
+    if (!ts) return '--';
+    try {
+        const d = new Date(ts * 1000);
+        return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    } catch (e) {
+        return '--';
+    }
+}
+
+function renderBenchmarkMetrics(result) {
+    const decodeEl = document.getElementById('bench-decode-tps');
+    const prefillEl = document.getElementById('bench-prefill-tps');
+    const ttftEl = document.getElementById('bench-ttft');
+    const peakEl = document.getElementById('bench-peak-gpu');
+    const peakSubEl = document.getElementById('bench-peak-gpu-sub');
+
+    if (!result) {
+        if (decodeEl) decodeEl.textContent = '--';
+        if (prefillEl) prefillEl.textContent = '--';
+        if (ttftEl) ttftEl.textContent = '--';
+        if (peakEl) peakEl.textContent = '--';
+        if (peakSubEl) peakSubEl.textContent = 'VRAM / Temp / W';
+        return;
+    }
+
+    if (decodeEl) decodeEl.textContent = (result.decode_tps ?? 0).toFixed(1);
+    if (prefillEl) prefillEl.textContent = (result.prefill_tps ?? 0).toFixed(1);
+    if (ttftEl) ttftEl.textContent = (result.ttft_ms ?? 0).toFixed(0);
+    if (peakEl) {
+        peakEl.textContent = result.peak_vram_mib > 0
+            ? `${(result.peak_vram_mib / 1024).toFixed(1)}G`
+            : '--';
+    }
+    if (peakSubEl) {
+        const parts = [];
+        if (result.peak_temp_c > 0) parts.push(`${result.peak_temp_c.toFixed(0)}°C`);
+        if (result.peak_power_w > 0) parts.push(`${result.peak_power_w.toFixed(0)}W`);
+        peakSubEl.textContent = parts.length ? parts.join(' / ') : 'VRAM peak';
+    }
+}
+
+function renderBenchmarkHistory(history) {
+    const tbody = document.getElementById('benchmark-history-body');
+    if (!tbody) return;
+    if (!Array.isArray(history) || history.length === 0) {
+        tbody.innerHTML = '<tr><td colspan="6" class="bench-empty">No benchmark runs yet.</td></tr>';
+        return;
+    }
+    tbody.innerHTML = history.map(r => {
+        const vramStr = r.peak_vram_mib > 0 ? `${(r.peak_vram_mib / 1024).toFixed(1)} GB` : '--';
+        return `
+            <tr>
+                <td>${escapeHtml(formatBenchmarkTime(r.timestamp))}</td>
+                <td>${escapeHtml(r.preset || '--')}</td>
+                <td>${escapeHtml((r.decode_tps ?? 0).toFixed(1))} tok/s</td>
+                <td>${escapeHtml((r.prefill_tps ?? 0).toFixed(1))} tok/s</td>
+                <td>${escapeHtml((r.ttft_ms ?? 0).toFixed(0))} ms</td>
+                <td>${escapeHtml(vramStr)}</td>
+            </tr>
+        `;
+    }).join('');
+}
+
+async function loadBenchmarkHistory(modelId) {
+    try {
+        const res = await apiFetch(`/api/benchmarks?model=${encodeURIComponent(modelId)}`);
+        if (!res.ok) return;
+        const data = await res.json();
+        if (appState.activeBenchmarkModel !== modelId) return;
+        renderBenchmarkMetrics(data.latest || null);
+        renderBenchmarkHistory(data.history || []);
+    } catch (e) {
+        console.error('Failed to load benchmark history:', e);
+    }
+}
+
+function openBenchmarkModal(modelId) {
+    const model = appState.models.find(m => m.id === modelId);
+    appState.activeBenchmarkModel = modelId;
+
+    const titleEl = document.getElementById('benchmark-model-title');
+    if (titleEl) titleEl.textContent = model ? model.name : modelId;
+
+    const statusEl = document.getElementById('benchmark-status');
+    if (statusEl && !appState.benchmarkRunning) statusEl.style.display = 'none';
+
+    renderBenchmarkMetrics(model ? model.lastBenchmark : null);
+    renderBenchmarkHistory([]);
+    openModal('benchmark-overlay');
+    loadBenchmarkHistory(modelId);
+}
+
+function closeBenchmarkModal() {
+    closeModal('benchmark-overlay');
+    appState.activeBenchmarkModel = null;
+}
+
+async function handleRunBenchmark() {
+    const modelId = appState.activeBenchmarkModel;
+    if (!modelId || appState.benchmarkRunning) return;
+
+    const presetEl = document.getElementById('benchmark-preset');
+    const preset = presetEl ? presetEl.value : 'quick';
+    const runBtn = document.getElementById('btn-run-benchmark');
+    const statusEl = document.getElementById('benchmark-status');
+    const statusText = document.getElementById('benchmark-status-text');
+
+    appState.benchmarkRunning = true;
+    const origHtml = runBtn ? runBtn.innerHTML : '';
+    if (runBtn) {
+        runBtn.disabled = true;
+        runBtn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Running...';
+    }
+    const startedAt = Date.now();
+    if (statusEl) statusEl.style.display = 'flex';
+    if (statusText) statusText.textContent = `Running '${preset}' benchmark (cold-starting if needed)... 0s`;
+    appState.benchmarkTimerId = setInterval(() => {
+        const elapsed = Math.floor((Date.now() - startedAt) / 1000);
+        if (statusText) statusText.textContent = `Running '${preset}' benchmark... ${elapsed}s`;
+    }, 1000);
+
+    try {
+        const res = await apiFetch('/api/benchmark', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ model: modelId, preset }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data.success) {
+            throw new Error(data.error || data.message || `Benchmark failed (HTTP ${res.status})`);
+        }
+        const result = data.result;
+        const target = appState.models.find(m => m.id === modelId);
+        if (target) {
+            target.lastBenchmark = result;
+            updateModelCardDOM(target);
+        }
+        if (appState.activeBenchmarkModel === modelId) {
+            renderBenchmarkMetrics(result);
+            await loadBenchmarkHistory(modelId);
+        }
+        showToast(`Benchmark complete: ${(result.decode_tps || 0).toFixed(1)} tok/s decode`, 'success');
+    } catch (err) {
+        showToast(err.message || 'Benchmark failed', 'error');
+        console.error('Benchmark error:', err);
+    } finally {
+        appState.benchmarkRunning = false;
+        if (appState.benchmarkTimerId) {
+            clearInterval(appState.benchmarkTimerId);
+            appState.benchmarkTimerId = null;
+        }
+        if (statusEl) statusEl.style.display = 'none';
+        if (runBtn) {
+            runBtn.disabled = false;
+            runBtn.innerHTML = origHtml || '<i class="fa-solid fa-play"></i> Run Benchmark';
         }
     }
 }

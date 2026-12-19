@@ -12,9 +12,13 @@ Usage:
 import sys
 import os
 import platform
+import re
+import shlex
 import subprocess
 import json
 import shutil
+import sysconfig
+import tempfile
 from pathlib import Path
 
 # ─── Color helpers (fallback to plain if no tty) ───────────────────────────
@@ -87,12 +91,88 @@ def ask_choice(question, options):
         except (ValueError, EOFError):
             pass
 
+def _real_user_home():
+    """Return the invoking user's home directory even when running under sudo."""
+    sudo_user = os.environ.get("SUDO_USER")
+    if sudo_user and hasattr(os, "geteuid") and os.geteuid() == 0:
+        try:
+            import pwd
+            return pwd.getpwnam(sudo_user).pw_dir
+        except Exception:
+            pass
+    return os.path.expanduser("~")
+
+
+def _expand_user_path(path):
+    """Expand leading ~ using the invoking user's home directory."""
+    if not path:
+        return path
+    home = _real_user_home()
+    if path == "~":
+        return home
+    if path.startswith("~/") or path.startswith("~\\"):
+        return os.path.join(home, path[2:])
+    return os.path.expanduser(path)
+
+
+def _chown_to_real_user(path):
+    """If running via sudo on POSIX, hand ownership of created files back to SUDO_USER."""
+    sudo_user = os.environ.get("SUDO_USER")
+    if not sudo_user or not hasattr(os, "geteuid") or os.geteuid() != 0:
+        return
+    try:
+        import pwd
+        pw = pwd.getpwnam(sudo_user)
+        target = Path(path)
+        if target.is_dir():
+            for root, dirs, files in os.walk(target):
+                os.chown(root, pw.pw_uid, pw.pw_gid)
+                for d in dirs:
+                    try:
+                        os.chown(os.path.join(root, d), pw.pw_uid, pw.pw_gid)
+                    except OSError:
+                        pass
+                for f in files:
+                    try:
+                        os.chown(os.path.join(root, f), pw.pw_uid, pw.pw_gid)
+                    except OSError:
+                        pass
+        elif target.exists():
+            os.chown(target, pw.pw_uid, pw.pw_gid)
+    except Exception:
+        pass
+
+
+def ask_int(question, default=0):
+    """Prompt for an integer with retry on invalid input."""
+    while True:
+        raw = ask_text(question, str(default))
+        try:
+            return int(raw)
+        except ValueError:
+            print_warn(f"Please enter a valid integer (got {raw!r}).")
+
+
 def require_admin():
-    """Ensure script runs with admin/root privileges."""
+    """Ensure script runs with admin/root privileges when required."""
+    os_type = detect_os()
+    if os_type == "windows":
+        try:
+            import ctypes
+            is_admin = bool(ctypes.windll.shell32.IsUserAnAdmin())
+        except Exception:
+            is_admin = False
+        if not is_admin:
+            print_err("This installer requires Administrator privileges.")
+            print_err("Please run PowerShell or Command Prompt as Administrator.")
+            sys.exit(1)
+        return
+    if os_type == "macos":
+        # macOS installer only supports manual mode and does not need root.
+        return
     if os.geteuid() != 0:
         print_err("This installer requires root/admin privileges.")
-        print_err("Please run with: sudo python3 install.py")
-        print_err("(On Windows, run PowerShell as Administrator)")
+        print_err("Please run with: sudo python3 install_linux_mac.py")
         sys.exit(1)
 
 # ─── OS Detection ──────────────────────────────────────────────────────────
@@ -335,25 +415,27 @@ def detect_gpu():
     # Check Vulkan (secondary backend)
     if shutil.which("vulkaninfo"):
         try:
+            vk_idx = 0
             out = subprocess.check_output(
                 ["vulkaninfo", "--summary"], stderr=subprocess.DEVNULL, timeout=5)
             for line in out.decode().split("\n"):
                 if "deviceName" in line:
-                    name = line.split(":")[1].strip()
+                    name = line.split(":", 1)[1].strip()
                     # Skip if already detected by NVIDIA/ROCm
                     existing = [d["name"] for d in result["devices"]]
                     if name not in existing:
                         result["devices"].append({
                             "name": name,
                             "backend": "Vulkan",
-                            "index": len(result["devices"]),
+                            "index": vk_idx,
                             "memory": "unknown",
                         })
+                        vk_idx += 1
         except Exception:
             pass
 
     # Try to get device IDs from llama-server --list-devices
-    # This gives us the exact format llama-server expects (e.g. "ROCm0", "Vulkan0", "CUDA:0")
+    # This gives us the exact format llama-server expects (e.g. "ROCm0", "Vulkan0", "CUDA0")
     binary = find_llama_server_binary()
     llama_devices = enumerate_llama_devices(binary)
     result["_llama_devices"] = llama_devices
@@ -366,13 +448,13 @@ def detect_gpu():
         if (backend, idx) in llama_devices:
             dev["device_id"] = llama_devices[(backend, idx)]
         elif backend == "CUDA":
-            dev["device_id"] = f"CUDA:{idx}"  # CUDA uses colon format
+            dev["device_id"] = f"CUDA{idx}"
         elif backend == "ROCm":
             dev["device_id"] = f"ROCm{idx}"  # ROCm uses no separator (e.g. "ROCm0")
         elif backend == "Vulkan":
             dev["device_id"] = f"Vulkan{idx}"  # Vulkan uses no separator (e.g. "Vulkan0")
         else:
-            dev["device_id"] = f"{backend}:{idx}"
+            dev["device_id"] = f"{backend}{idx}"
 
     if not result["devices"]:
         result["devices"] = [{"name": "CPU", "backend": "CPU", "index": 0, "memory": "system", "device_id": "CPU"}]
@@ -383,11 +465,11 @@ def detect_gpu():
 def find_llama_server_binary():
     """Search common locations for llama-server binary."""
     common_paths = [
-        os.path.expanduser("~/bin/llama-server"),
-        os.path.expanduser("~/.llama/llama-server"),
+        _expand_user_path("~/bin/llama-server"),
+        _expand_user_path("~/.llama/llama-server"),
         "/usr/local/bin/llama-server",
         "/usr/bin/llama-server",
-        os.path.expanduser("./llama-server"),
+        os.path.abspath("./llama-server"),
     ]
     for p in common_paths:
         if os.path.isfile(p) and os.access(p, os.X_OK):
@@ -420,8 +502,7 @@ def enumerate_llama_devices(binary_path=None):
                 continue
             # Format is "BackendN: description" or "Backend:N: description"
             # Match "Backend" + optional ":" + index at start
-            import re
-            m = re.match(r'^([A-Za-z]+)(\d+):', line)
+            m = re.match(r'^([A-Za-z]+):?(\d+):', line)
             if m:
                 backend = m.group(1)
                 idx = int(m.group(2))
@@ -439,8 +520,8 @@ def find_gguf_files(base_dir=None):
         candidates = [base_dir]
     else:
         candidates = [
-            os.path.expanduser("~/models"),
-            os.path.expanduser("~/.cache/huggingface/hub/"),
+            _expand_user_path("~/models"),
+            _expand_user_path("~/.cache/huggingface/hub/"),
             "/opt/models",
             "./models",
         ]
@@ -491,7 +572,7 @@ def step_prerequisites(os_type, app_dir):
     
     # Check if all required packages are available
     missing_packages = []
-    for pkg_name in ["flask"]:
+    for pkg_name in ["websockets", "mcp", "httpx"]:
         try:
             __import__(pkg_name.lower())
         except ImportError:
@@ -504,7 +585,11 @@ def step_prerequisites(os_type, app_dir):
         print_warn(f"Missing packages: {', '.join(missing_packages)}")
         
         # Check if we're in an externally-managed environment (PEP 668)
-        is_pep668 = os.path.exists("/usr/lib/python3/dist-packages/externally-managed")
+        stdlib_dir = sysconfig.get_path("stdlib") or ""
+        is_pep668 = (
+            os.path.exists(os.path.join(stdlib_dir, "EXTERNALLY-MANAGED"))
+            or os.path.exists("/usr/lib/python3/dist-packages/EXTERNALLY-MANAGED")
+        )
         
         if is_pep668:
             print_info("Detected externally-managed Python environment (PEP 668).")
@@ -515,6 +600,7 @@ def step_prerequisites(os_type, app_dir):
                 print_info(f"Creating virtual environment at {venv_path}...")
                 try:
                     subprocess.run([sys.executable, "-m", "venv", str(venv_path)], check=True)
+                    _chown_to_real_user(venv_path)
                     print_ok("Virtual environment created.")
                     used_venv = True
                 except subprocess.CalledProcessError:
@@ -535,6 +621,7 @@ def step_prerequisites(os_type, app_dir):
                 result = subprocess.run([str(pip_exe), "install", "-r", str(requirements_file)],
                                        check=False)
                 if result.returncode == 0:
+                    _chown_to_real_user(venv_path)
                     print_ok("Dependencies installed in virtual environment.")
                 else:
                     print_err("Failed to install dependencies in venv.")
@@ -554,7 +641,6 @@ def step_prerequisites(os_type, app_dir):
                 print_err("Failed to install dependencies.")
                 print_info("Please install manually:")
                 if os_type == "linux":
-                    print_info("  sudo apt install python3-flask  # Debian/Ubuntu")
                     print_info("  sudo pip3 install --break-system-packages -r requirements.txt")
                 elif os_type == "macos":
                     print_info("  pip3 install -r requirements.txt")
@@ -572,16 +658,16 @@ def step_prerequisites(os_type, app_dir):
     common_paths = []
     if os_type == "linux":
         common_paths = [
-            os.path.expanduser("~/bin/llama-server"),
-            os.path.expanduser("~/.llama/llama-server"),
+            _expand_user_path("~/bin/llama-server"),
+            _expand_user_path("~/.llama/llama-server"),
             "/usr/local/bin/llama-server",
             "/usr/bin/llama-server",
-            os.path.expanduser("./llama-server"),
+            os.path.abspath("./llama-server"),
         ]
     elif os_type == "macos":
         common_paths = [
-            os.path.expanduser("~/bin/llama-server"),
-            os.path.expanduser("./llama-server"),
+            _expand_user_path("~/bin/llama-server"),
+            os.path.abspath("./llama-server"),
         ]
     elif os_type == "windows":
         common_paths = [
@@ -603,8 +689,7 @@ def step_prerequisites(os_type, app_dir):
             ver_str = f" ({ver})" if ver else ""
             print(f"      {i}. {path}{ver_str}")
         print()
-        selected_idx = int(ask_text("  Select binary [1-{}] or 0 to skip".format(len(auto_detected)),
-                                      "1"))
+        selected_idx = ask_int("  Select binary [1-{}] or 0 to skip".format(len(auto_detected)), 1)
         if selected_idx > 0 and selected_idx <= len(auto_detected):
             binary_path = auto_detected[selected_idx - 1][0]
             print_ok(f"Using: {binary_path}")
@@ -666,12 +751,18 @@ def step_gpu_config(gpu_info):
             try:
                 indices = [int(x.strip()) - 1 for x in device_str.split(",")]
                 available_devices = [devices[i] for i in indices if 0 <= i < len(devices)]
+                if not available_devices:
+                    print_warn("No valid device indices selected; using all detected devices.")
+                    available_devices = devices
             except ValueError:
                 available_devices = devices
     else:
         available_devices = devices
 
-    if gpu_info["type"] == "cpu" and not available_devices[0].get("backend") == "CPU":
+    if not available_devices:
+        available_devices = [{"name": "CPU", "backend": "CPU", "index": 0, "memory": "system", "device_id": "CPU"}]
+
+    if gpu_info["type"] == "cpu" and available_devices[0].get("backend") != "CPU":
         print_warn("No GPU detected. Models will run in CPU mode (slower).")
         if ask("Continue anyway?", True):
             available_devices = [{"name": "CPU", "backend": "CPU", "index": 0, "memory": "system"}]
@@ -703,7 +794,7 @@ def step_gpu_config(gpu_info):
         if all_layers:
             config["nGpuLayers_val"] = 999
         else:
-            config["nGpuLayers_val"] = int(ask_text("  How many layers to offload to GPU?", "99"))
+            config["nGpuLayers_val"] = ask_int("  How many layers to offload to GPU?", 99)
     else:
         config["nGpuLayers_val"] = 0
 
@@ -713,8 +804,8 @@ def step_gpu_config(gpu_info):
     # ── Web UI port ──
     print()
     print_info("▎ Web UI settings:")
-    config["webUIPort"] = int(ask_text("  Web UI port (management dashboard)", "8002"))
-    config["masterPort"] = int(ask_text("  Master API port (model endpoint)", "9000"))
+    config["webUIPort"] = ask_int("  Web UI port (management dashboard)", 8002)
+    config["masterPort"] = ask_int("  Master API port (model endpoint)", 9000)
 
     if single_port:
         print_info("  (In single-port mode, all models share the master API port)")
@@ -725,23 +816,32 @@ def step_gpu_config(gpu_info):
 
 def _configure_model(chosen, gpu_config, data_dir=None):
     """Configure a single model. Returns model_config dict."""
-    filename = os.path.basename(chosen)
-    model_id = filename.replace(".gguf", "").replace("-", "").replace("_", "")[:20].lower()
+    if data_dir:
+        expanded_dir = _expand_user_path(data_dir)
+        try:
+            rel = os.path.relpath(chosen, expanded_dir)
+            filename = rel if not rel.startswith("..") else os.path.basename(chosen)
+        except ValueError:
+            filename = os.path.basename(chosen)
+    else:
+        filename = os.path.basename(chosen)
+    base_filename = os.path.basename(chosen)
+    model_id = base_filename.replace(".gguf", "").replace("-", "").replace("_", "")[:20].lower()
 
     print()
     print_info("▎ Model details:")
-    model_name = ask_text("  Display name", default=filename.replace(".gguf", ""))
+    model_name = ask_text("  Display name", default=base_filename.replace(".gguf", ""))
     model_desc = ask_text("  Description (purpose/use-case)", default="")
 
     print()
     print_info("▎ Model runtime settings:")
-    ctx_size = int(ask_text("  Context size (tokens)", "16384"))
-    n_parallel = int(ask_text("  Parallel requests", "2"))
+    ctx_size = ask_int("  Context size (tokens)", 16384)
+    n_parallel = ask_int("  Parallel requests", 2)
 
     # Port
     master_port = gpu_config.get("masterPort", 9000)
     if gpu_config["mode"] == "multi_port":
-        model_port = int(ask_text("  Model port", "9001"))
+        model_port = ask_int("  Model port", 9001)
     else:
         model_port = master_port
         print_info(f"  (Single-port mode: using master port {master_port})")
@@ -795,7 +895,10 @@ def _configure_model(chosen, gpu_config, data_dir=None):
     n_gpu_layers = gpu_config.get("nGpuLayers_val", 0)
     n_gpu_layers_override = ask_text("  GPU layers override (leave empty for global setting)", default="")
     if n_gpu_layers_override:
-        n_gpu_layers = int(n_gpu_layers_override)
+        try:
+            n_gpu_layers = int(n_gpu_layers_override)
+        except ValueError:
+            print_warn(f"Invalid GPU layers value {n_gpu_layers_override!r}; keeping {n_gpu_layers}.")
 
     # Additional llama-server params
     additional_params = ask_text("  Additional llama-server flags (space-separated, leave empty if N/A)", default="")
@@ -825,7 +928,10 @@ def _configure_model(chosen, gpu_config, data_dir=None):
     if mmproj:
         model_config["mmproj"] = mmproj
     if additional_params:
-        model_config["additionalParams"] = additional_params
+        try:
+            model_config["extraArgs"] = shlex.split(additional_params)
+        except ValueError:
+            model_config["extraArgs"] = additional_params.split()
 
     return model_config
 
@@ -867,14 +973,16 @@ def step_model_setup(binary_path, gpu_config):
 
         data_dir = ask_text(
             "Path to directory containing your GGUF model files",
-            default=os.path.expanduser("~/models")
+            default=_expand_user_path("~/models")
         )
+        data_dir = _expand_user_path(data_dir)
 
         if not os.path.isdir(data_dir):
             print_warn(f"Directory does not exist: {data_dir}")
             if ask("Create this directory?", True):
                 try:
                     os.makedirs(data_dir, exist_ok=True)
+                    _chown_to_real_user(data_dir)
                     print_ok(f"Created directory: {data_dir}")
                 except Exception as e:
                     print_err(f"Failed to create directory: {e}")
@@ -954,6 +1062,10 @@ def install_systemd(app_dir, venv_path=None):
     else:
         python_exe = "/usr/bin/env python3"
 
+    exec_start = f'"{python_exe}" "{app_dir}/server.py"' if " " in python_exe or " " in str(app_dir) else f"{python_exe} {app_dir}/server.py"
+    if python_exe == "/usr/bin/env python3":
+        exec_start = f'/usr/bin/env python3 "{app_dir}/server.py"'
+
     content = f"""\
 [Unit]
 Description=LlamaShift LLM Workstation Manager
@@ -961,12 +1073,11 @@ After=network.target
 
 [Service]
 User={user}
-Group={user}
 WorkingDirectory={app_dir}
-ExecStart={python_exe} {app_dir}/server.py
+ExecStart={exec_start}
 Restart=always
 RestartSec=3
-Environment=PATH=/usr/bin:/usr/local/bin
+Environment=PATH=/usr/local/bin:/usr/bin:/bin:/opt/rocm/bin:/usr/local/cuda/bin
 LimitNOFILE=65536
 
 [Install]
@@ -994,10 +1105,13 @@ def install_windows_service(app_dir):
     nssm_path = shutil.which("nssm")
     if nssm_path:
         print_info("Using NSSM to install Windows service...")
+        logs_dir = app_dir / "logs"
+        logs_dir.mkdir(parents=True, exist_ok=True)
         subprocess.run([nssm_path, "install", service_name, python_exe], check=True)
+        subprocess.run([nssm_path, "set", service_name, "AppParameters", f'"{app_dir / "server.py"}"'], check=True)
         subprocess.run([nssm_path, "set", service_name, "AppDirectory", str(app_dir)], check=True)
-        subprocess.run([nssm_path, "set", service_name, "AppStdout", str(app_dir / "logs\\llamashift.log")], check=True)
-        subprocess.run([nssm_path, "set", service_name, "AppStderr", str(app_dir / "logs\\llamashift.log")], check=True)
+        subprocess.run([nssm_path, "set", service_name, "AppStdout", str(logs_dir / "llamashift.log")], check=True)
+        subprocess.run([nssm_path, "set", service_name, "AppStderr", str(logs_dir / "llamashift.log")], check=True)
         subprocess.run([nssm_path, "start", service_name], check=True)
         print_ok(f"Windows service '{service_name}' installed via NSSM.")
         return {"method": "windows-nssm", "service": service_name}
@@ -1039,7 +1153,16 @@ def install_windows_service(app_dir):
 </Task>
 """
     task_name = "\\LlamaShift"
-    subprocess.run(["schtasks", "/Create", "/TN", task_name, "/XML", task_xml, "/F"], check=True)
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".xml", encoding="utf-16", delete=False) as tf:
+        tf.write(task_xml)
+        xml_path = tf.name
+    try:
+        subprocess.run(["schtasks", "/Create", "/TN", task_name, "/XML", xml_path, "/F"], check=True)
+    finally:
+        try:
+            os.unlink(xml_path)
+        except OSError:
+            pass
     print_ok(f"Scheduled task '{task_name}' created.")
     return {"method": "windows-schtasks", "service": task_name}
 
@@ -1050,13 +1173,13 @@ def generate_config(app_dir, binary_path, gpu_config, model_config, data_dir=Non
     if data_dir is None:
         data_dir = str(app_dir / "models")
     else:
-        # Expand ~ if present
-        data_dir = os.path.expanduser(data_dir)
+        data_dir = _expand_user_path(data_dir)
 
     config = {
         "appName": "llamashift",
         "serviceName": "llamashift",
-        "masterPort": model_config.get("masterPort", 9000) if model_config else 9000,
+        "serverPort": gpu_config.get("webUIPort", 8002),
+        "masterPort": gpu_config.get("masterPort", 9000),
         "binaryPath": binary_path or "",
         "dataDir": data_dir,
         "mode": gpu_config["mode"],
@@ -1072,6 +1195,7 @@ def generate_config(app_dir, binary_path, gpu_config, model_config, data_dir=Non
     config_path = app_dir / "config.json"
     with open(config_path, "w") as f:
         json.dump(config, f, indent=2)
+    _chown_to_real_user(config_path)
 
     print_ok(f"config.json written to {config_path}")
     return config
@@ -1105,11 +1229,11 @@ def main():
     # Step 3: Model setup
     model_config, data_dir = step_model_setup(binary_path, gpu_config)
 
+    # Generate config BEFORE starting the service so server.py reads the real config
+    config = generate_config(app_dir, binary_path, gpu_config, model_config, data_dir)
+
     # Step 4: Install service
     service_config = step_install_service(os_type, app_dir, venv_path)
-
-    # Generate config
-    config = generate_config(app_dir, binary_path, gpu_config, model_config, data_dir)
 
     # Final summary
     print_header("Installation Complete!")
@@ -1117,7 +1241,7 @@ def main():
     print_ok("LlamaShift is configured and ready.")
     print()
     print_info("Configuration:  config.json")
-    print_info(f"Server URL:     http://localhost:{config['masterPort'] if model_config else 9000} (UI on :8002)")
+    print_info(f"Server URL:     http://localhost:{config['masterPort']} (UI on :{config.get('serverPort', 8002)})")
 
     if service_config["method"] != "manual":
         print_info(f"Service:        {service_config['method']} — {service_config.get('service', '')}")

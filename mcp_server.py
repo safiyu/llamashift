@@ -4,10 +4,8 @@ import asyncio
 import json
 import logging
 import os
-import signal
+import re
 import sys
-import urllib.error
-import urllib.request
 from typing import Any
 
 import httpx
@@ -37,7 +35,7 @@ MAIN_SERVER_URL: str = os.environ.get("MAIN_SERVER_URL", "http://localhost:8002"
 MCP_AUTH_TOKEN: str = os.environ.get("MCP_AUTH_TOKEN", "")
 API_TIMEOUT: int = int(os.environ.get("MCP_API_TIMEOUT", "30"))
 MCP_PORT: int = int(os.environ.get("MCP_PORT", "28003"))
-MCP_HOST: str = os.environ.get("MCP_HOST", "")
+MCP_HOST: str = os.environ.get("MCP_HOST", "127.0.0.1")
 
 # Reusable httpx async client (lazy-initialized)
 _http_client: httpx.AsyncClient | None = None
@@ -88,7 +86,13 @@ async def _get_client() -> httpx.AsyncClient:
     return _http_client
 
 
-async def _call_api(method: str, path: str, data: dict[str, Any] | None = None) -> dict[str, Any]:
+async def _call_api(
+    method: str,
+    path: str,
+    data: dict[str, Any] | None = None,
+    params: dict[str, Any] | None = None,
+    timeout: float | None = None,
+) -> dict[str, Any]:
     """Make an async HTTP call to the main server REST API.
 
     Raises MCPError on HTTP errors or connection failures.
@@ -96,7 +100,10 @@ async def _call_api(method: str, path: str, data: dict[str, Any] | None = None) 
     client = await _get_client()
 
     try:
-        response = await client.request(method, path, json=data)
+        req_timeout = httpx.Timeout(timeout) if timeout is not None else None
+        response = await client.request(
+            method, path, json=data, params=params, timeout=req_timeout
+        )
 
         # Handle HTTP errors
         if response.status_code >= 400:
@@ -213,12 +220,16 @@ async def _do_get_mode() -> dict[str, Any]:
     return {"mode": data.get("mode"), "modes": data.get("modes", [])}
 
 
-async def _do_start_model(model_id: str) -> dict[str, Any]:
-    data = await _call_api("POST", "/api/start", {"model": model_id})
+async def _do_start_model(model_id: str, force: bool = False) -> dict[str, Any]:
+    payload: dict[str, Any] = {"model": model_id}
+    if force:
+        payload["force"] = True
+    data = await _call_api("POST", "/api/start", payload)
     return {
         "success": data.get("success"),
         "message": data.get("message"),
         "stopped": data.get("stopped", []),
+        "warnings": data.get("warnings", []),
     }
 
 
@@ -240,7 +251,7 @@ async def _do_stop_all_models() -> dict[str, Any]:
 
 
 async def _do_get_model_logs(model_id: str, lines: int) -> dict[str, Any]:
-    data = await _call_api("GET", f"/api/logs?model={model_id}&lines={lines}")
+    data = await _call_api("GET", "/api/logs", params={"model": model_id, "lines": lines})
     return {
         "model": data.get("model"),
         "logs": data.get("logs", ""),
@@ -257,32 +268,26 @@ async def _do_set_mode(mode: str) -> dict[str, Any]:
     }
 
 
-# =============================================================================
-# Resources (synchronous — read-only, call sync wrappers)
-# =============================================================================
+async def _do_benchmark_model(
+    model_id: str,
+    preset: str = "quick",
+    max_tokens: int | None = None,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {"model": model_id, "preset": preset}
+    if max_tokens is not None:
+        payload["max_tokens"] = max_tokens
+    return await _call_api(
+        "POST",
+        "/api/benchmark",
+        payload,
+        timeout=max(float(API_TIMEOUT), 180.0),
+    )
 
-def _sync_models_list() -> dict[str, Any]:
-    """Sync wrapper for list_models (for resource decorators)."""
+
+async def _do_health_check() -> dict[str, Any]:
+    """Async health check against the main server (sends auth header when configured)."""
     try:
-        return asyncio.run(_do_list_models())
-    except MCPError as e:
-        return {"error": str(e), "error_type": "MCPError"}
-
-
-def _sync_model_status() -> dict[str, Any]:
-    """Sync wrapper for get_model_status."""
-    try:
-        return asyncio.run(_do_get_model_status())
-    except MCPError as e:
-        return {"error": str(e), "error_type": "MCPError"}
-
-
-def _sync_health_check() -> dict[str, Any]:
-    """Sync health check for resource."""
-    try:
-        req = urllib.request.Request(f"{MAIN_SERVER_URL}/api/status")
-        with urllib.request.urlopen(req, timeout=5) as resp:
-            status = json.loads(resp.read().decode("utf-8"))
+        status = await _call_api("GET", "/api/status")
         return {
             "status": "ok",
             "main_server": MAIN_SERVER_URL,
@@ -297,61 +302,49 @@ def _sync_health_check() -> dict[str, Any]:
         }
 
 
-def _sync_gpu_info() -> dict[str, Any]:
-    try:
-        return asyncio.run(_do_get_gpu_info())
-    except MCPError as e:
-        return {"error": str(e), "error_type": "MCPError"}
-
-
-def _sync_system_stats() -> dict[str, Any]:
-    try:
-        return asyncio.run(_do_get_system_stats())
-    except MCPError as e:
-        return {"error": str(e), "error_type": "MCPError"}
-
-
-def _sync_mode() -> dict[str, Any]:
-    try:
-        return asyncio.run(_do_get_mode())
-    except MCPError as e:
-        return {"error": str(e), "error_type": "MCPError"}
-
+# =============================================================================
+# Resources (async — directly awaited by FastMCP's event loop)
+# =============================================================================
 
 @mcp.resource("config://models")
-def resource_models() -> str:
+async def resource_models() -> str:
     """Real-time listing of all available LLM models with their configurations."""
-    return json.dumps(_sync_models_list(), indent=2)
+    result = await _safe_call_async("resource_models", _do_list_models(), {"models": {}})
+    return json.dumps(result, indent=2)
 
 
 @mcp.resource("status://models")
-def resource_model_status() -> str:
+async def resource_model_status() -> str:
     """Current running/stopped status of all models with resource usage."""
-    return json.dumps(_sync_model_status(), indent=2)
+    result = await _safe_call_async("resource_model_status", _do_get_model_status(), {})
+    return json.dumps(result, indent=2)
 
 
 @mcp.resource("health://server")
-def resource_health() -> str:
+async def resource_health() -> str:
     """Health status of the MCP server and connection to the main server."""
-    return json.dumps(_sync_health_check(), indent=2)
+    return json.dumps(await _do_health_check(), indent=2)
 
 
 @mcp.resource("gpu://info")
-def resource_gpu_info() -> str:
+async def resource_gpu_info() -> str:
     """GPU telemetry: temperature, utilization, memory, power."""
-    return json.dumps(_sync_gpu_info(), indent=2)
+    result = await _safe_call_async("resource_gpu_info", _do_get_gpu_info(), {})
+    return json.dumps(result, indent=2)
 
 
 @mcp.resource("system://stats")
-def resource_system_stats() -> str:
+async def resource_system_stats() -> str:
     """System resource statistics including CPU load and memory usage."""
-    return json.dumps(_sync_system_stats(), indent=2)
+    result = await _safe_call_async("resource_system_stats", _do_get_system_stats(), {})
+    return json.dumps(result, indent=2)
 
 
 @mcp.resource("config://mode")
-def resource_mode() -> str:
+async def resource_mode() -> str:
     """Current deployment mode (single_port or multi_port)."""
-    return json.dumps(_sync_mode(), indent=2)
+    result = await _safe_call_async("resource_mode", _do_get_mode(), {})
+    return json.dumps(result, indent=2)
 
 
 
@@ -364,15 +357,17 @@ def _validate_model_id(model_id: str) -> dict[str, Any] | None:
     """Validate model_id parameter. Returns error dict or None."""
     if not model_id or not isinstance(model_id, str) or not model_id.strip():
         return {"error": "model_id must be a non-empty string"}
+    if not re.match(r"^[a-zA-Z0-9_.-]+$", model_id):
+        return {"error": "model_id contains invalid characters"}
     return None
 
 
 @mcp.tool()
 async def list_models() -> dict[str, Any]:
-    """List all available LLM models with their configurations and current status.
+    """List all configured LLM models with their static configurations.
 
     Returns model IDs, names, filenames, ports, devices, and context sizes.
-    Run this first to discover available model IDs before using other tools.
+    Use get_model_status to inspect live running/stopped status and resource usage.
     """
     return await _safe_call_async(
         "list_models",
@@ -392,18 +387,19 @@ async def get_model_status() -> dict[str, Any]:
 
 
 @mcp.tool()
-async def start_model(model_id: str) -> dict[str, Any]:
+async def start_model(model_id: str, force: bool = False) -> dict[str, Any]:
     """Start an LLM model by its identifier.
 
     In single-port mode, stops any currently running model first.
     In multi-port mode, can run multiple models simultaneously.
+    Set force=True to override strictVram warnings (HTTP 409).
     """
     err = _validate_model_id(model_id)
     if err:
         return err
     return await _safe_call_async(
         f"start_model({model_id})",
-        _do_start_model(model_id),
+        _do_start_model(model_id, force=force),
         {},
     )
 
@@ -502,9 +498,34 @@ async def set_mode(mode: str) -> dict[str, Any]:
 
 
 @mcp.tool()
+async def benchmark_model(
+    model_id: str,
+    preset: str = "quick",
+    max_tokens: int | None = None,
+) -> dict[str, Any]:
+    """Run a standardized speed & VRAM benchmark against a model.
+
+    Args:
+        model_id: The model identifier
+        preset: 'quick' (128 tok), 'standard' (256 tok), or 'long_prefill' (2k prompt)
+        max_tokens: Optional token limit override (16-2048)
+    """
+    err = _validate_model_id(model_id)
+    if err:
+        return err
+    if preset not in ("quick", "standard", "long_prefill"):
+        return {"error": f"Invalid preset '{preset}'. Must be 'quick', 'standard', or 'long_prefill'."}
+    return await _safe_call_async(
+        f"benchmark_model({model_id})",
+        _do_benchmark_model(model_id, preset=preset, max_tokens=max_tokens),
+        {},
+    )
+
+
+@mcp.tool()
 async def health_check() -> dict[str, Any]:
     """Check the health status of the MCP server and its connection to the main server."""
-    return _sync_health_check()
+    return await _do_health_check()
 
 
 
@@ -512,10 +533,11 @@ async def health_check() -> dict[str, Any]:
 # Server Entry Point
 # =============================================================================
 
-def _signal_handler() -> None:
-    """Handle shutdown signals gracefully."""
-    logger.info("Shutdown signal received, closing resources...")
-    asyncio.run(_close_client())
+async def _startup_check() -> dict[str, Any]:
+    try:
+        return await _call_api("GET", "/api/status")
+    finally:
+        await _close_client()
 
 
 def run_mcp_server(port: int | None = None, host: str | None = None) -> None:
@@ -525,27 +547,25 @@ def run_mcp_server(port: int | None = None, host: str | None = None) -> None:
     via the /sse endpoint and invoked via POST to /message.
     """
     port = port if port is not None else MCP_PORT
-    host = host if host is not None else MCP_HOST
+    host = (host if host is not None else MCP_HOST) or "127.0.0.1"
 
     # Log configuration at startup
     logger.info("MCP Server configuration:")
     logger.info("  - Main server: %s", MAIN_SERVER_URL)
     logger.info("  - Auth token: %s", "configured" if MCP_AUTH_TOKEN else "not set (unauthenticated)")
     logger.info("  - API timeout: %ds", API_TIMEOUT)
+    logger.info("  - Bind host: %s", host)
     logger.info("  - Port: %d", port)
+    if MCP_AUTH_TOKEN and host not in ("127.0.0.1", "localhost", "::1"):
+        logger.warning(
+            "MCP server is bound to non-loopback host '%s' WITHOUT incoming authentication "
+            "while MCP_AUTH_TOKEN is configured; restrict access with a firewall or reverse proxy.",
+            host,
+        )
 
-    # Register signal handlers for graceful shutdown
+    # Verify main server is reachable at startup (close client so mcp.run gets a fresh one on its loop)
     try:
-        import signal as sig
-        for s in (sig.SIGINT, sig.SIGTERM):
-            sig.signal(s, lambda *_: sys.exit(0))
-    except (OSError, ValueError):
-        # signal() only works in main thread; non-main threads skip gracefully
-        pass
-
-    # Verify main server is reachable at startup
-    try:
-        status = asyncio.run(_call_api("GET", "/api/status"))
+        status = asyncio.run(_startup_check())
         logger.info("Main server is running (mode: %s)", status.get("mode"))
     except MCPError as e:
         logger.warning("Could not connect to main server at %s: %s", MAIN_SERVER_URL, e)
@@ -553,7 +573,7 @@ def run_mcp_server(port: int | None = None, host: str | None = None) -> None:
     except Exception as e:
         logger.warning("Startup connectivity check failed: %s", e)
 
-    logger.info("MCP Server starting on http://%s:%d", host or "*", port)
+    logger.info("MCP Server starting on http://%s:%d", host, port)
 
     # In MCP 1.x port/host lived on mcp.settings; in 2.x they are passed to run()
     if hasattr(mcp.settings, "port"):
@@ -561,14 +581,14 @@ def run_mcp_server(port: int | None = None, host: str | None = None) -> None:
             mcp.settings.port = port
         except Exception:
             pass
-    if host and hasattr(mcp.settings, "host"):
+    if hasattr(mcp.settings, "host"):
         try:
             mcp.settings.host = host
         except Exception:
             pass
 
     try:
-        mcp.run(transport="sse", port=port, host=host or "0.0.0.0")
+        mcp.run(transport="sse", port=port, host=host)
     except TypeError:
         mcp.run(transport="sse")
 
@@ -582,7 +602,9 @@ if __name__ == "__main__":
             print(f"Invalid port number: {sys.argv[1]}. Using default {MCP_PORT}.")
 
     if len(sys.argv) > 2:
+        MAIN_SERVER_URL = sys.argv[2]
         os.environ["MAIN_SERVER_URL"] = sys.argv[2]
+        _http_client = None
 
     run_mcp_server(port)
 

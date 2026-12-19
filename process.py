@@ -44,7 +44,8 @@ _security_log_lock = threading.Lock()
 # the old model. Requests sent straight to a model port are not tracked.
 _flight_cv = threading.Condition()
 _inflight = {}   # port -> number of in-flight gateway requests
-_swapping = {}   # port -> (incoming model id, reject_all) while a swap is draining or loading
+_swapping = {}   # port -> (incoming model id, reject_all, token) while a swap is draining or loading
+_swap_seq = 0
 
 
 def try_begin_request(port, model_id):
@@ -80,13 +81,22 @@ def is_swapped_out(port, model_id):
 
 
 def begin_swap(port, incoming_model_id, restart=False):
-    """Mark *port* as swapping; new gateway requests for other models get 503 model_swapping."""
+    """Mark *port* as swapping; returns a version token for conditional end_swap()."""
+    global _swap_seq
     with _flight_cv:
-        _swapping[port] = (incoming_model_id, bool(restart))
+        _swap_seq += 1
+        token = _swap_seq
+        _swapping[port] = (incoming_model_id, bool(restart), token)
+        return token
 
 
-def end_swap(port):
+def end_swap(port, token=None):
     with _flight_cv:
+        current = _swapping.get(port)
+        if current is None:
+            return
+        if token is not None and current[2] != token:
+            return
         _swapping.pop(port, None)
         _flight_cv.notify_all()
 
@@ -117,26 +127,36 @@ def drain_and_kill(port, pid, incoming_model_id, restart=False):
     return kill_process(pid)
 
 
-def end_swap_when_healthy(swap_ports, health_port, timeout):
-    """Release swap marks once the new model answers /health (or after *timeout*)."""
+def end_swap_when_healthy(swap_ports, health_port, timeout, proc=None, tokens=None):
+    """Release swap marks once the new model answers /health, dies, or *timeout* expires."""
     def _run():
         import http.client
         deadline = time.monotonic() + float(timeout)
         try:
             while time.monotonic() < deadline:
+                if proc is not None and proc.poll() is not None:
+                    return
+                conn = None
                 try:
                     conn = http.client.HTTPConnection("127.0.0.1", int(health_port), timeout=2)
                     conn.request("GET", "/health")
-                    ok = conn.getresponse().status == 200
-                    conn.close()
-                    if ok:
+                    resp = conn.getresponse()
+                    resp.read()
+                    if resp.status == 200:
                         return
                 except Exception:
                     pass
+                finally:
+                    if conn is not None:
+                        try:
+                            conn.close()
+                        except Exception:
+                            pass
                 time.sleep(0.5)
         finally:
             for p in swap_ports:
-                end_swap(p)
+                tok = tokens.get(p) if isinstance(tokens, dict) else None
+                end_swap(p, tok)
     threading.Thread(target=_run, daemon=True, name="swap-release").start()
 
 
@@ -247,10 +267,11 @@ def reap_idle_models(idle_timeout_seconds):
             if mid in candidates:
                 continue
             if mode == "single_port" and not cfg.get("dedicated"):
-                if port == master_port and cfg.get("filename", "") in cmdline:
+                filename = cfg.get("filename", "")
+                if port == master_port and filename and _cmdline_matches_model_file(cmdline, filename):
                     candidates[mid] = (pid, port)
             else:
-                if _process_matches_model(cmdline, cfg, mid):
+                if _process_matches_model(cmdline, cfg, mid, expected_port=port):
                     candidates[mid] = (pid, port)
             if len(candidates) == len(MODELS):
                 break
@@ -288,25 +309,38 @@ def reap_idle_models(idle_timeout_seconds):
             print(f"[reaper] Model {mid} is busy processing on port {port}, skipping reap")
             touch_model_activity(mid, port, pid)
             continue
-        print(f"[reaper] Model {mid} idle for {int(now - ts)}s "
-              f"(> {int(idle_timeout_seconds)}s), unloading")
-        reaped.append(mid)
-        clear_model_activity(mid)
-        with _proc_lock:
-            _model_processes.pop(mid, None)
-            with _active_processes_lock:
-                _active_processes.discard(mid)
-        with _log_lock:
-            handle = _log_handles.pop(mid, None)
-            if handle:
-                try:
-                    handle.close()
-                except OSError:
-                    pass
+
+        # Atomically claim the port against incoming requests before killing
+        global _swap_seq
+        with _flight_cv:
+            if _inflight.get(port, 0) > 0:
+                continue
+            _swap_seq += 1
+            reap_token = _swap_seq
+            _swapping[port] = (None, True, reap_token)
+
         try:
-            kill_process(pid)
-        except Exception as e:
-            print(f"[reaper] Failed to stop {mid}: {e}")
+            print(f"[reaper] Model {mid} idle for {int(now - ts)}s "
+                  f"(> {int(idle_timeout_seconds)}s), unloading")
+            reaped.append(mid)
+            clear_model_activity(mid)
+            with _proc_lock:
+                _model_processes.pop(mid, None)
+                with _active_processes_lock:
+                    _active_processes.discard(mid)
+            with _log_lock:
+                handle = _log_handles.pop(mid, None)
+                if handle:
+                    try:
+                        handle.close()
+                    except OSError:
+                        pass
+            try:
+                kill_process(pid)
+            except Exception as e:
+                print(f"[reaper] Failed to stop {mid}: {e}")
+        finally:
+            end_swap(port, reap_token)
     return reaped
 
 
@@ -349,86 +383,81 @@ def _idle_reaper_loop(interval_seconds=15):
 
 
 def _notify_state_changed(reaped_model_ids):
-    """Push an immediate WebSocket state update after an unload event."""
+    """Push an immediate WebSocket state update onto the main WS event loop."""
     try:
-        import asyncio
-        from telemetry import _ws_broadcast
+        from telemetry import schedule_ws_broadcast
         from config import get_server_port
 
-        def _payload():
-            return {
-                "type": "state",
-                "timestamp": time.time(),
-                "reason": "idle_unload",
-                "unloaded": reaped_model_ids,
-                "gateway": f"http://localhost:{get_server_port()}/v1",
-            }
-
-        sent = {"done": False}
-
-        def _run():
-            try:
-                asyncio.run(_ws_broadcast(_payload()))
-            except Exception:
-                pass
-            finally:
-                sent["done"] = True
-
-        threading.Thread(target=_run, daemon=True, name="ws-unload-notify").start()
+        schedule_ws_broadcast({
+            "type": "state",
+            "timestamp": time.time(),
+            "reason": "idle_unload",
+            "unloaded": reaped_model_ids,
+            "gateway": f"http://localhost:{get_server_port()}/v1",
+        })
     except Exception:
         pass
 
 
 # ─── Cross-Platform Process Detection ──────────────────────────────────────
+def _is_llama_server_cmd(cmd):
+    """Return True if *cmd* is a llama-server process (ignoring grep/shells/tail)."""
+    if not cmd:
+        return False
+    first = cmd.strip().split(None, 1)[0].strip("\"'")
+    base = os.path.basename(first.replace("\\", "/")).lower()
+    if base in ("grep", "egrep", "fgrep", "rg", "bash", "sh", "zsh", "fish", "tail", "cat", "less", "ps"):
+        return False
+    # Handle python-wrapped fake_llama_server or direct llama-server binary
+    if "llama-server" in base:
+        return True
+    if base.startswith("python"):
+        parts = cmd.strip().split(None, 2)
+        if len(parts) >= 2 and "llama-server" in os.path.basename(parts[1].strip("\"'")).lower():
+            return True
+    return False
+
+
 def get_running_servers():
     """Scans running llama-server processes on the system and maps them by port."""
     running = {}
     
     if IS_WINDOWS:
-        # Windows: use tasklist + wmic or powershell
         try:
+            ps_cmd = (
+                "Get-CimInstance Win32_Process -Filter \"Name LIKE '%llama%'\" | "
+                "Select-Object ProcessId, CommandLine | ConvertTo-Json -Compress"
+            )
             res = subprocess.run(
-                ["powershell", "-Command", 
-                 "Get-Process | Where-Object { $_.ProcessName -like '*llama*' } | "
-                 "Select-Object Id, Id, CommandLine | Format-List"],
+                ["powershell", "-NoProfile", "-Command", ps_cmd],
                 capture_output=True, text=True, timeout=10
             )
-            # Fallback: simpler approach
-            if res.returncode != 0:
-                res = subprocess.run(
-                    ["wmic", "process", "where", "name='llama-server.exe' OR name='llama-server'", 
-                     "get", "ProcessId,CommandLine"],
-                    capture_output=True, text=True, timeout=10
-                )
             if res.returncode == 0 and res.stdout.strip():
-                for line in res.stdout.splitlines()[1:]:  # skip header
-                    line = line.strip()
-                    if not line:
+                raw = json.loads(res.stdout.strip())
+                items = raw if isinstance(raw, list) else [raw]
+                for item in items:
+                    if not isinstance(item, dict):
                         continue
-                    parts = line.split(None, 1)
-                    if len(parts) >= 2:
-                        pid_str, cmd = parts
-                        if "llama-server" in cmd:
-                            port_match = re.search(r'(?:--port|-p)\s+(\d+)', cmd)
-                            if port_match:
-                                try:
-                                    running[int(port_match.group(1))] = {
-                                        "pid": int(pid_str), "cmd": cmd
-                                    }
-                                except ValueError:
-                                    pass
+                    pid_val = item.get("ProcessId")
+                    cmd = item.get("CommandLine") or ""
+                    if pid_val and _is_llama_server_cmd(cmd):
+                        port_match = re.search(r'(?:--port|-p)(?:\s+|=)(\d+)', cmd)
+                        if port_match:
+                            running[int(port_match.group(1))] = {
+                                "pid": int(pid_val), "cmd": cmd
+                            }
         except Exception as e:
             print(f"[process] Windows process scan error: {e}")
     else:
-        # Linux (including Docker): use ps
+        # Linux / macOS (including Docker): use ps with -ww so long args are not truncated
         try:
             res = subprocess.run(
-                ["ps", "-eo", "pid,args"], 
-                capture_output=True, text=True, check=True
+                ["ps", "-eo", "pid,args", "-ww"],
+                capture_output=True, text=True, check=True, timeout=10
             )
             lines = res.stdout.splitlines()
         except Exception as e:
-            print(f"[process] Linux process scan error: {e}")
+            print(f"[process] Process scan error: {e}")
             return running
 
         for line in lines[1:]:  # skip header
@@ -439,9 +468,8 @@ def get_running_servers():
             if len(parts) < 2:
                 continue
             pid_str, cmd = parts
-            
-            if "llama-server" in cmd:
-                port_match = re.search(r'(?:--port|-p)\s+(\d+)', cmd)
+            if _is_llama_server_cmd(cmd):
+                port_match = re.search(r'(?:--port|-p)(?:\s+|=)(\d+)', cmd)
                 if port_match:
                     try:
                         pid = int(pid_str)
@@ -506,21 +534,22 @@ def get_model_context_stats(port, default_ctx=None):
                     tid = s.get("id_task", -1)
                     if tid is not None and isinstance(tid, int) and tid > task_id:
                         task_id = tid
-                    n_ctx = s.get("n_ctx", 0)
+                    n_ctx = int(s.get("n_ctx") or 0)
                     if n_ctx > max_ctx:
                         max_ctx = n_ctx
-                    prompt_tokens = s.get("n_prompt_tokens", 0)
+                    prompt_tokens = int(s.get("n_prompt_tokens") or 0)
                     decoded_tokens = 0
                     next_token = s.get("next_token", [])
                     if next_token and isinstance(next_token, list) and len(next_token) > 0:
-                        decoded_tokens = next_token[0].get("n_decoded", 0)
+                        decoded_tokens = int((next_token[0] or {}).get("n_decoded") or 0)
                     total_used += (prompt_tokens + decoded_tokens)
                 if not max_ctx and default_ctx:
                     max_ctx = int(default_ctx)
-                pct = round((total_used / max_ctx * 100), 1) if max_ctx > 0 else 0.0
+                total_capacity = max_ctx * max(1, len(slots)) if len(slots) > 1 and total_used > max_ctx else max_ctx
+                pct = round(min(100.0, (total_used / total_capacity * 100)), 1) if total_capacity > 0 else 0.0
                 return {
                     "used": total_used,
-                    "total": max_ctx,
+                    "total": total_capacity,
                     "pct": pct,
                     "is_processing": is_processing,
                     "task_id": task_id,
@@ -537,7 +566,10 @@ def get_host_stats():
     mem_used = 0
     mem_total = 0
     mem_pct = 0.0
+    mem_cached = 0
+    swap_used = 0
     cpu_count = 0
+    cpu_model = ""
     load_avg_1m = 0.0
     load_avg_5m = 0.0
     load_avg_15m = 0.0
@@ -556,11 +588,15 @@ def get_host_stats():
         except Exception:
             pass
 
-        # CPU count from /proc/cpuinfo
+        # CPU count and model name from /proc/cpuinfo
         try:
             with open("/proc/cpuinfo", "r") as f:
                 cpuinfo_data = f.read()
                 cpu_count = cpuinfo_data.count("processor\t")
+                for line in cpuinfo_data.splitlines():
+                    if line.lower().startswith("model name") and ":" in line:
+                        cpu_model = line.split(":", 1)[1].strip()
+                        break
                 if cpu_count == 0:
                     nproc_res = subprocess.run(["nproc"], capture_output=True, text=True, timeout=5)
                     if nproc_res.returncode == 0:
@@ -573,21 +609,29 @@ def get_host_stats():
             except Exception:
                 cpu_count = 0
 
-        # CPU temperature from hwmon sensors
+        # CPU temperature from hwmon sensors (CPU sensors only, ignore GPU/NVMe/VRM)
+        _cpu_hwmon_names = (
+            "coretemp", "k10temp", "zenpower", "cpu_thermal",
+            "acpitz", "thinkpad", "dell_smm", "soc_thermal",
+        )
         try:
             hwmon_base = "/sys/class/hwmon"
             if os.path.isdir(hwmon_base):
                 for hwmon_dir in os.listdir(hwmon_base):
                     hwmon_path = os.path.join(hwmon_base, hwmon_dir)
+                    hwmon_name = ""
                     temp_input_files = []
                     try:
                         if os.path.isdir(hwmon_path):
+                            name_path = os.path.join(hwmon_path, "name")
+                            if os.path.exists(name_path):
+                                with open(name_path, "r") as nf:
+                                    hwmon_name = nf.read().strip().lower()
+                            if not any(n in hwmon_name for n in _cpu_hwmon_names):
+                                continue
                             for f_name in os.listdir(hwmon_path):
                                 if f_name.startswith("temp") and f_name.endswith("_input"):
                                     temp_input_files.append(f_name)
-                            if os.path.exists(os.path.join(hwmon_path, "name")):
-                                with open(os.path.join(hwmon_path, "name"), "r") as nf:
-                                    hwmon_name = nf.read().strip()
                     except (IOError, OSError):
                         continue
 
@@ -597,7 +641,7 @@ def get_host_stats():
                             with open(temp_path, "r") as tf:
                                 temp_milli_c = int(tf.read().strip())
                                 temp_c = temp_milli_c / 1000.0
-                                if 20.0 <= temp_c <= 100.0:
+                                if 20.0 <= temp_c <= 105.0:
                                     cpu_temp = max(cpu_temp, temp_c)
                         except (IOError, OSError, ValueError):
                             continue
@@ -607,7 +651,6 @@ def get_host_stats():
         try:
             with open("/proc/meminfo", "r") as f:
                 mem_info = {}
-                mem_cached_kb = 0
                 mem_swap_total_kb = 0
                 mem_swap_used_kb = 0
                 for line in f:
@@ -616,16 +659,20 @@ def get_host_stats():
                         key = parts[0].strip()
                         val = int(parts[1].split()[0])
                         mem_info[key] = val
-                        if key in ("MemFree", "Buffers", "Cached", "SReclaimable"):
-                            mem_cached_kb += val
                         if key == "SwapTotal":
                             mem_swap_total_kb = val
                         if key == "SwapFree":
-                            mem_swap_used_kb = mem_swap_total_kb - val
+                            mem_swap_used_kb = max(0, mem_swap_total_kb - val)
                 mem_total = mem_info.get("MemTotal", 0) // 1024
                 mem_free = mem_info.get("MemFree", 0) // 1024
                 mem_avail = mem_info.get("MemAvailable", mem_free) // 1024
-                mem_used = mem_total - mem_avail
+                mem_used = max(0, mem_total - mem_avail)
+                mem_cached = (
+                    mem_info.get("Buffers", 0)
+                    + mem_info.get("Cached", 0)
+                    + mem_info.get("SReclaimable", 0)
+                ) // 1024
+                swap_used = mem_swap_used_kb // 1024
                 mem_pct = (mem_used / mem_total) * 100 if mem_total > 0 else 0.0
         except Exception:
             pass
@@ -697,18 +744,22 @@ def get_host_stats():
         "cpu_load": round(cpu_load, 2),
         "cpu_count": cpu_count,
         "cpu_count_str": cpu_count_str,
+        "cpu_model": cpu_model,
         "load_avg_1m": round(load_avg_1m, 2),
         "load_avg_5m": round(load_avg_5m, 2),
         "load_avg_15m": round(load_avg_15m, 2),
         "cpu_temp": round(cpu_temp, 1),
         "mem_used": mem_used,
         "mem_total": mem_total,
+        "mem_cached": mem_cached,
+        "swap_used": swap_used,
         "mem_pct": round(mem_pct, 1),
     }
 
 
 _nvml_lib = None
 _nvml_initialized = False
+_nvml_lock = threading.Lock()
 
 
 def _get_nvidia_power_fallback():
@@ -717,43 +768,61 @@ def _get_nvidia_power_fallback():
     try:
         import ctypes
         import ctypes.util
-        if _nvml_lib is None:
-            lib_name = ctypes.util.find_library('nvidia-ml') or 'libnvidia-ml.so.1' or 'libnvidia-ml.so'
-            if lib_name:
-                _nvml_lib = ctypes.CDLL(lib_name)
-        if _nvml_lib:
-            if not _nvml_initialized:
+        with _nvml_lock:
+            if _nvml_lib is None:
+                candidates = (
+                    ("nvml.dll",) if IS_WINDOWS
+                    else (ctypes.util.find_library("nvidia-ml"), "libnvidia-ml.so.1", "libnvidia-ml.so")
+                )
+                for lib_name in candidates:
+                    if not lib_name:
+                        continue
+                    try:
+                        _nvml_lib = ctypes.CDLL(lib_name)
+                        break
+                    except OSError:
+                        continue
+            if _nvml_lib and not _nvml_initialized:
                 if _nvml_lib.nvmlInit() == 0:
                     _nvml_initialized = True
-            if _nvml_initialized:
-                dev = ctypes.c_void_p()
-                if _nvml_lib.nvmlDeviceGetHandleByIndex(0, ctypes.byref(dev)) == 0:
-                    p_mw = ctypes.c_uint()
-                    if _nvml_lib.nvmlDeviceGetPowerUsage(dev, ctypes.byref(p_mw)) == 0 and p_mw.value > 0:
-                        return round(p_mw.value / 1000.0, 1)
+        if _nvml_lib and _nvml_initialized:
+            dev = ctypes.c_void_p()
+            if _nvml_lib.nvmlDeviceGetHandleByIndex(0, ctypes.byref(dev)) == 0:
+                p_mw = ctypes.c_uint()
+                if _nvml_lib.nvmlDeviceGetPowerUsage(dev, ctypes.byref(p_mw)) == 0 and p_mw.value > 0:
+                    return round(p_mw.value / 1000.0, 1)
 
-                    class _NvmlVal(ctypes.Union):
-                        _fields_ = [
-                            ('dVal', ctypes.c_double),
-                            ('uiVal', ctypes.c_uint),
-                            ('ulVal', ctypes.c_ulong),
-                            ('ullVal', ctypes.c_ulonglong),
-                            ('sval', ctypes.c_char * 8),
-                        ]
-                    class _NvmlSample(ctypes.Structure):
-                        _fields_ = [
-                            ('timeStamp', ctypes.c_ulonglong),
-                            ('sampleValue', _NvmlVal)
-                        ]
-                    cnt = ctypes.c_uint(5)
-                    samples = (_NvmlSample * 5)()
-                    stype = ctypes.c_uint()
-                    if _nvml_lib.nvmlDeviceGetSamples(dev, 0, 0, ctypes.byref(stype), ctypes.byref(cnt), samples) == 0 and cnt.value > 0:
-                        latest = samples[cnt.value - 1]
-                        if stype.value == 1 and latest.sampleValue.uiVal > 0:
-                            return round(latest.sampleValue.uiVal / 1000.0, 1)
-                        elif stype.value == 0 and latest.sampleValue.dVal > 0:
-                            return round(latest.sampleValue.dVal, 1)
+                class _NvmlVal(ctypes.Union):
+                    _fields_ = [
+                        ('dVal', ctypes.c_double),
+                        ('uiVal', ctypes.c_uint),
+                        ('ulVal', ctypes.c_ulong),
+                        ('ullVal', ctypes.c_ulonglong),
+                        ('sval', ctypes.c_char * 8),
+                    ]
+                class _NvmlSample(ctypes.Structure):
+                    _fields_ = [
+                        ('timeStamp', ctypes.c_ulonglong),
+                        ('sampleValue', _NvmlVal)
+                    ]
+                cnt = ctypes.c_uint(5)
+                samples = (_NvmlSample * 5)()
+                stype = ctypes.c_uint()
+                get_samples = _nvml_lib.nvmlDeviceGetSamples
+                get_samples.argtypes = [
+                    ctypes.c_void_p,
+                    ctypes.c_uint,
+                    ctypes.c_ulonglong,
+                    ctypes.POINTER(ctypes.c_uint),
+                    ctypes.POINTER(ctypes.c_uint),
+                    ctypes.POINTER(_NvmlSample),
+                ]
+                if get_samples(dev, 0, ctypes.c_ulonglong(0), ctypes.byref(stype), ctypes.byref(cnt), samples) == 0 and cnt.value > 0:
+                    latest = samples[cnt.value - 1]
+                    if stype.value == 1 and latest.sampleValue.uiVal > 0:
+                        return round(latest.sampleValue.uiVal / 1000.0, 1)
+                    elif stype.value == 0 and latest.sampleValue.dVal > 0:
+                        return round(latest.sampleValue.dVal, 1)
     except Exception:
         pass
 
@@ -817,7 +886,7 @@ def _parse_amdsmi_val(v, default=0.0):
     if isinstance(v, dict):
         val = v.get("value", default)
         unit = str(v.get("unit", "")).strip().upper()
-        if val in ("N/A", "NA", "None", None):
+        if val in ("N/A", "NA", "None", None, ""):
             return default
         try:
             val = float(val)
@@ -829,13 +898,85 @@ def _parse_amdsmi_val(v, default=0.0):
             return val / 1024
         if unit in ("GB", "GIB"):
             return val * 1024
+        if unit in ("TB", "TIB"):
+            return val * 1024 * 1024
+        if unit == "MW":
+            return val / 1000.0
+        if unit == "UW":
+            return val / 1_000_000.0
         return val
-    s = str(v).replace("\u00b0C", "").replace("W", "").replace("%", "").replace("MB", "").replace("MiB", "").strip()
-    if s.lower() in ("n/a", "na", "none", ""):
+    raw_s = str(v).strip()
+    if raw_s.lower() in ("n/a", "na", "none", ""):
+        return default
+    m = re.match(r"^\s*([-+]?\d+(?:\.\d+)?)\s*([a-zA-Z°%]*)\s*$", raw_s)
+    if not m:
+        return default
+    try:
+        val = float(m.group(1))
+    except (ValueError, TypeError):
+        return default
+    unit = m.group(2).upper()
+    if unit in ("B", "BYTES"):
+        return val / (1024 * 1024)
+    if unit in ("KB", "KIB"):
+        return val / 1024
+    if unit in ("GB", "GIB"):
+        return val * 1024
+    if unit in ("TB", "TIB"):
+        return val * 1024 * 1024
+    if unit == "MW":
+        return val / 1000.0
+    if unit == "UW":
+        return val / 1_000_000.0
+    return val
+
+
+def _first_valid_amdsmi(obj, *keys):
+    """Return the first key in *obj* whose value is not None / N/A (handles dict values)."""
+    if not isinstance(obj, dict):
+        return None
+    for k in keys:
+        v = obj.get(k)
+        if v is None:
+            continue
+        if isinstance(v, dict):
+            inner = v.get("value")
+            if inner is None or str(inner).strip().lower() in ("n/a", "na", "none", ""):
+                continue
+            return v
+        if str(v).strip().lower() in ("n/a", "na", "none", ""):
+            continue
+        return v
+    return None
+
+
+def _parse_rocm_json(stdout):
+    """Parse single- or multi-line JSON from rocm-smi stdout."""
+    if not stdout:
+        return None
+    idx = stdout.find("{")
+    if idx < 0:
+        return None
+    try:
+        return json.loads(stdout[idx:])
+    except json.JSONDecodeError:
+        for line in stdout.splitlines():
+            s = line.strip()
+            if s.startswith("{"):
+                try:
+                    return json.loads(s)
+                except json.JSONDecodeError:
+                    continue
+    return None
+
+
+def _safe_nvidia_float(val, default=0.0):
+    s = str(val or "").strip()
+    if not s or s.startswith("[") or "n/a" in s.lower() or "not supported" in s.lower():
         return default
     try:
         return float(s)
-    except (ValueError, TypeError):
+    except ValueError:
         return default
 
 
@@ -928,10 +1069,10 @@ def get_gpu_telemetry():
 
                 nvidia_data = {
                     "name": parts[0],
-                    "temp": float(parts[1]),
-                    "util": float(parts[2]),
-                    "mem_used": float(parts[3]),
-                    "mem_total": float(parts[4]),
+                    "temp": _safe_nvidia_float(parts[1]),
+                    "util": _safe_nvidia_float(parts[2]),
+                    "mem_used": _safe_nvidia_float(parts[3]),
+                    "mem_total": _safe_nvidia_float(parts[4]),
                     "power": power_val
                 }
     except FileNotFoundError:
@@ -988,17 +1129,17 @@ def get_gpu_telemetry():
                 gpu_idx = card.get("gpu", 0)
 
                 temp_obj = card.get("temperature", {})
-                temp_raw = temp_obj.get("edge") or temp_obj.get("hotspot") or temp_obj.get("mem")
+                temp_raw = _first_valid_amdsmi(temp_obj, "edge", "hotspot", "mem")
 
                 usage_obj = card.get("usage", {})
-                util_raw = usage_obj.get("gfx_activity") or usage_obj.get("average_gfx_activity")
+                util_raw = _first_valid_amdsmi(usage_obj, "gfx_activity", "average_gfx_activity")
 
                 power_obj = card.get("power", {})
-                power_raw = power_obj.get("socket_power") or power_obj.get("average_socket_power")
+                power_raw = _first_valid_amdsmi(power_obj, "socket_power", "average_socket_power")
 
                 mem_obj = card.get("mem_usage", {})
-                vram_used_raw = mem_obj.get("used_vram") or mem_obj.get("used_visible_vram")
-                vram_total_raw = mem_obj.get("total_vram") or mem_obj.get("total_visible_vram")
+                vram_used_raw = _first_valid_amdsmi(mem_obj, "used_vram", "used_visible_vram")
+                vram_total_raw = _first_valid_amdsmi(mem_obj, "total_vram", "total_visible_vram")
 
                 gpu_name = _cached_amd_gpu_names.get(gpu_idx)
                 if not gpu_name:
@@ -1056,20 +1197,27 @@ def get_gpu_telemetry():
                 ], capture_output=True, text=True, timeout=10)
                 if res.returncode != 0 or not res.stdout.strip():
                     return None
-                json_line = None
-                for line in res.stdout.splitlines():
-                    stripped = line.strip()
-                    if stripped.startswith("{"):
-                        json_line = stripped
-                        break
-                if json_line is None:
+                raw = _parse_rocm_json(res.stdout)
+                if not isinstance(raw, dict) or not raw:
                     return None
-                raw = json.loads(json_line)
-                card = raw.get("card0", {})
+                # Prefer discrete GPU (largest total VRAM) rather than hardcoding card0
+                card_key = "card0" if "card0" in raw else next(iter(raw.keys()))
+                best_vram = -1
+                for ck, cv in raw.items():
+                    if not isinstance(cv, dict):
+                        continue
+                    try:
+                        vt = int(str(cv.get("VRAM Total Memory (B)") or cv.get("VRAM Total (B)") or 0).strip())
+                    except (ValueError, TypeError):
+                        vt = 0
+                    if vt > best_vram:
+                        best_vram = vt
+                        card_key = ck
+                card = raw.get(card_key, {})
 
                 def safe_float(val, default=0.0):
                     try:
-                        return float(str(val).replace("\u00b0C", "").replace("W", "").strip())
+                        return float(str(val).replace("\u00b0C", "").replace("W", "").replace("%", "").strip())
                     except (ValueError, TypeError):
                         return default
 
@@ -1098,13 +1246,10 @@ def get_gpu_telemetry():
                         "rocm-smi", "--showproductname", "--json"
                     ], capture_output=True, text=True, timeout=5)
                     if name_res.returncode == 0 and name_res.stdout.strip():
-                        for nline in name_res.stdout.splitlines():
-                            nstripped = nline.strip()
-                            if nstripped.startswith("{"):
-                                name_raw = json.loads(nstripped)
-                                name_card = name_raw.get("card0", {})
-                                gpu_name = name_card.get("Card Series", "AMD Radeon GPU")
-                                break
+                        name_raw = _parse_rocm_json(name_res.stdout)
+                        if isinstance(name_raw, dict):
+                            name_card = name_raw.get(card_key) or name_raw.get("card0", {})
+                            gpu_name = name_card.get("Card Series", "AMD Radeon GPU")
                 except (FileNotFoundError, subprocess.TimeoutExpired, json.JSONDecodeError):
                     pass
 
@@ -1172,7 +1317,7 @@ def get_available_devices():
                         "id": f"nvidia-{parts[0].strip()}",
                         "name": parts[1].strip(),
                         "type": "nvidia",
-                        "vram": float(parts[2]) if len(parts) > 2 else 0.0
+                        "vram": _safe_nvidia_float(parts[2]) if len(parts) > 2 else 0.0
                     })
     except (FileNotFoundError, subprocess.TimeoutExpired):
         pass
@@ -1220,41 +1365,37 @@ def get_available_devices():
                 "--json"
             ], capture_output=True, text=True, timeout=10)
             if res.returncode == 0 and res.stdout.strip():
-                json_line = None
-                for line in res.stdout.splitlines():
-                    stripped = line.strip()
-                    if stripped.startswith("{"):
-                        json_line = stripped
-                        break
-                if json_line:
-                    raw = json.loads(json_line)
-                    card = raw.get("card0", {})
-                    gpu_name = card.get("Card Series", "AMD Radeon GPU")
-                    # rocm-smi doesn't provide VRAM directly, query separately
-                    vram_mb = 0.0
+                raw = _parse_rocm_json(res.stdout)
+                if isinstance(raw, dict) and raw:
+                    vram_raw = None
                     try:
                         vram_res = subprocess.run([
                             "rocm-smi", "--showmeminfo", "vram", "--json"
                         ], capture_output=True, text=True, timeout=10)
                         if vram_res.returncode == 0 and vram_res.stdout.strip():
-                            for vline in vram_res.stdout.splitlines():
-                                vstripped = vline.strip()
-                                if vstripped.startswith("{"):
-                                    vram_raw = json.loads(vstripped)
-                                    vram_card = vram_raw.get("card0", {})
-                                    vram_total = vram_card.get("VRAM Total Memory (B)", 0)
-                                    vram_mb = float(vram_total) / (1024 * 1024) if vram_total else 0.0
-                                    break
+                            vram_raw = _parse_rocm_json(vram_res.stdout)
                     except (FileNotFoundError, subprocess.TimeoutExpired, json.JSONDecodeError):
                         pass
 
-                    devices.append({
-                        "id": "amd-0",
-                        "name": gpu_name,
-                        "type": "amd",
-                        "vram": vram_mb
-                    })
-                    amd_found = True
+                    for idx, (card_key, card) in enumerate(sorted(raw.items())):
+                        if not isinstance(card, dict):
+                            continue
+                        gpu_name = card.get("Card Series", "AMD Radeon GPU")
+                        vram_mb = 0.0
+                        if isinstance(vram_raw, dict):
+                            vram_card = vram_raw.get(card_key, {})
+                            vram_total = vram_card.get("VRAM Total Memory (B)", 0)
+                            try:
+                                vram_mb = float(vram_total) / (1024 * 1024) if vram_total else 0.0
+                            except (ValueError, TypeError):
+                                vram_mb = 0.0
+                        devices.append({
+                            "id": f"amd-{idx}",
+                            "name": gpu_name,
+                            "type": "amd",
+                            "vram": vram_mb
+                        })
+                        amd_found = True
         except (FileNotFoundError, subprocess.TimeoutExpired, json.JSONDecodeError):
             pass
         except Exception:
@@ -1286,11 +1427,14 @@ def get_available_devices():
             )
             if res.returncode == 0 and res.stdout.strip():
                 gpu_info = json.loads(res.stdout.strip())
-                if gpu_info:
-                    gpu_name = gpu_info.get("Name", "AMD Radeon GPU")
-                    adapter_ram = gpu_info.get("AdapterRAM", 0)
+                items = gpu_info if isinstance(gpu_info, list) else ([gpu_info] if isinstance(gpu_info, dict) else [])
+                for idx, item in enumerate(items):
+                    if not isinstance(item, dict):
+                        continue
+                    gpu_name = item.get("Name", "AMD Radeon GPU")
+                    adapter_ram = item.get("AdapterRAM", 0)
                     devices.append({
-                        "id": f"amd-0",
+                        "id": f"amd-{idx}",
                         "name": gpu_name,
                         "type": "amd",
                         "vram": adapter_ram / (1024 * 1024) if adapter_ram else 0.0
@@ -1346,63 +1490,104 @@ def get_process_env(binary_path):
     return proc_env
 
 
-def _process_matches_model(cmdline, model_cfg, model_id):
-    """Check if a process's command line matches this model."""
-    if not cmdline:
+def _cmdline_matches_model_file(cmdline, filename):
+    """Return True if *cmdline* passes *filename* via --model / -m (not --model-draft or --mmproj)."""
+    if not cmdline or not filename:
         return False
-    
-    cmdline_lower = cmdline.lower()
-    
-    if "llama-server" not in cmdline_lower:
+    import shlex
+    try:
+        tokens = shlex.split(cmdline, posix=not IS_WINDOWS)
+    except ValueError:
+        tokens = cmdline.split()
+
+    target_norm = filename.replace("\\", "/").lower()
+    target_base = os.path.basename(target_norm)
+
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        arg_val = None
+        if tok in ("--model", "-m") and i + 1 < len(tokens):
+            arg_val = tokens[i + 1]
+            i += 2
+        elif tok.startswith("--model="):
+            arg_val = tok.split("=", 1)[1]
+            i += 1
+        else:
+            i += 1
+            continue
+
+        val_norm = arg_val.strip("\"'").replace("\\", "/").lower()
+        if (
+            val_norm == target_norm
+            or os.path.basename(val_norm) == target_base
+            or ("/" in target_norm and val_norm.endswith("/" + target_norm))
+        ):
+            return True
+    return False
+
+
+def _process_matches_model(cmdline, model_cfg, model_id, expected_port=None):
+    """Check if a process's command line matches this model and its effective port."""
+    if not cmdline or not isinstance(model_cfg, dict):
         return False
-    
-    port_str = f"--port {model_cfg.get('port', '')}"
-    port_match = port_str in cmdline or f"--port={model_cfg.get('port', '')}" in cmdline
-    
+
+    if "llama-server" not in cmdline.lower():
+        return False
+
+    if expected_port is None:
+        try:
+            from config import get_global_mode, _CONFIG
+            if get_global_mode() == "single_port" and not model_cfg.get("dedicated"):
+                expected_port = (_CONFIG or {}).get("masterPort", 9000)
+            else:
+                expected_port = model_cfg.get("port")
+        except Exception:
+            expected_port = model_cfg.get("port")
+
+    port_match = False
+    if expected_port is not None and str(expected_port) != "":
+        port_match = bool(
+            re.search(rf"(?:--port|-p)(?:\s+|=){re.escape(str(expected_port))}(?:\s|$)", cmdline)
+        )
+
     filename = model_cfg.get("filename", "")
     if not filename:
         return False
-    
-    filename_lower = filename.lower()
-    
-    filename_match = False
-    if filename_lower in cmdline_lower:
-        idx = cmdline_lower.find(filename_lower)
-        if idx >= 0:
-            before = cmdline_lower[idx-1] if idx > 0 else ''
-            if before in ('/', '\\'):
-                filename_match = True
-            else:
-                context_before = cmdline_lower[max(0, idx-20):idx]
-                if '--model' in context_before:
-                    filename_match = True
-    
-    return port_match and filename_match
+
+    return port_match and _cmdline_matches_model_file(cmdline, filename)
 
 
 def _cleanup_stale_tracked_processes():
     """Remove tracked model processes that are dead or no longer match their config."""
     from config import MODELS
-    stale_models = []
     with _proc_lock:
-        for mid, proc in list(_model_processes.items()):
-            dead = False
-            if proc.poll() is not None:
-                dead = True
-            elif not is_llama_server(proc.pid):
-                dead = True
-            else:
-                cmdline = get_process_cmdline(proc.pid)
-                if mid in MODELS:
-                    if not _process_matches_model(cmdline, MODELS[mid], mid):
-                        dead = True
+        snapshot = list(_model_processes.items())
 
-            if dead:
-                stale_models.append(mid)
-                _model_processes.pop(mid, None)
-                with _active_processes_lock:
-                    _active_processes.discard(mid)
+    stale = []
+    for mid, proc in snapshot:
+        dead = False
+        if proc.poll() is not None:
+            dead = True
+        elif not is_llama_server(proc.pid):
+            dead = True
+        else:
+            cmdline = get_process_cmdline(proc.pid)
+            cfg = MODELS.get(mid)
+            if cfg is not None and not _process_matches_model(cmdline, cfg, mid):
+                dead = True
+        if dead:
+            stale.append((mid, proc))
 
+    stale_models = []
+    if stale:
+        with _proc_lock:
+            for mid, proc in stale:
+                if _model_processes.get(mid) is proc:
+                    _model_processes.pop(mid, None)
+                    stale_models.append(mid)
+                    with _active_processes_lock:
+                        _active_processes.discard(mid)
     return stale_models
 
 
@@ -1499,6 +1684,22 @@ def get_child_processes(pid):
     return child_pids
 
 
+def _is_zombie(pid):
+    """True if Linux /proc/<pid>/stat reports state Z (zombie)."""
+    if not IS_LINUX:
+        return False
+    try:
+        with open(f"/proc/{pid}/stat", "r") as f:
+            stat = f.read()
+        rparen = stat.rfind(")")
+        if rparen >= 0:
+            state = stat[rparen + 2:rparen + 3]
+            return state == "Z"
+    except OSError:
+        pass
+    return False
+
+
 def _pid_gone(pid):
     """True once *pid* no longer exists; reaps our own child first, since a zombie still answers kill(pid, 0)."""
     try:
@@ -1509,12 +1710,16 @@ def _pid_gone(pid):
         os.kill(pid, 0)
     except ProcessLookupError:
         return True
+    except PermissionError:
+        return False
     return False
 
 
 def kill_process(pid):
     """Gracefully terminates a process by PID, including all child processes."""
     pid = int(pid)
+    if _is_zombie(pid):
+        return _pid_gone(pid)
     if not is_llama_server(pid):
         print(f"[!] PID {pid} is not a llama-server, skipping")
         return True
@@ -1545,10 +1750,26 @@ def kill_process(pid):
                 return False
             except ProcessLookupError:
                 return True
+            except PermissionError:
+                return False
         else:
+            own_pgrp = os.getpgrp()
+            pgid = None
             try:
-                os.killpg(os.getpgid(pid), signal.SIGTERM)
+                cand_pgid = os.getpgid(pid)
+                if cand_pgid != own_pgrp:
+                    pgid = cand_pgid
             except ProcessLookupError:
+                return _pid_gone(pid)
+            except OSError:
+                pgid = None
+
+            if pgid is not None:
+                try:
+                    os.killpg(pgid, signal.SIGTERM)
+                except ProcessLookupError:
+                    return _pid_gone(pid)
+            else:
                 os.kill(pid, signal.SIGTERM)
             
             for _ in range(30):
@@ -1556,11 +1777,24 @@ def kill_process(pid):
                 if _pid_gone(pid):
                     return True
 
-            os.kill(pid, signal.SIGKILL)
+            if _is_zombie(pid):
+                return _pid_gone(pid)
+            if not is_llama_server(pid):
+                return _pid_gone(pid)
+
+            if pgid is not None:
+                try:
+                    os.killpg(pgid, signal.SIGKILL)
+                except ProcessLookupError:
+                    return _pid_gone(pid)
+            else:
+                os.kill(pid, signal.SIGKILL)
             time.sleep(0.5)
             return _pid_gone(pid)
-    except (ProcessLookupError, PermissionError):
+    except ProcessLookupError:
         return True
+    except PermissionError:
+        return False
     except OSError:
         return False
     except subprocess.TimeoutExpired:
@@ -1577,27 +1811,34 @@ def _port_accepting(port):
         sock.close()
 
 
+_mcp_starting = False
+
+
 def start_mcp_server():
     """Start the MCP server process; returns False (with a clear log line) if it dies at launch."""
-    global _mcp_process
+    global _mcp_process, _mcp_starting
 
     with _mcp_lock:
         if _mcp_process and _mcp_process.poll() is None:
             print("[mcp] MCP server already running")
             return True
-
-    import config
-    mcp_port = config.get_mcp_port()
-    if mcp_port == config.get_ws_port():
-        print(f"[mcp] ERROR: MCP port {mcp_port} equals the WebSocket telemetry port; "
-              f"set MCP_PORT or WS_PORT to different values. MCP not started.")
-        return False
-
-    if _port_accepting(mcp_port):
-        print(f"[mcp] ERROR: port {mcp_port} is already in use; set MCP_PORT to a free port. MCP not started.")
-        return False
+        if _mcp_starting:
+            print("[mcp] MCP server is already starting")
+            return False
+        _mcp_starting = True
 
     try:
+        import config
+        mcp_port = config.get_mcp_port()
+        if mcp_port == config.get_ws_port():
+            print(f"[mcp] ERROR: MCP port {mcp_port} equals the WebSocket telemetry port; "
+                  f"set MCP_PORT or WS_PORT to different values. MCP not started.")
+            return False
+
+        if _port_accepting(mcp_port):
+            print(f"[mcp] ERROR: port {mcp_port} is already in use; set MCP_PORT to a free port. MCP not started.")
+            return False
+
         mcp_script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mcp_server.py")
         config._ensure_log_dir()
         log_path = os.path.join(config.LOG_DIR, "mcp.log")
@@ -1637,6 +1878,9 @@ def start_mcp_server():
     except Exception as e:
         print(f"[mcp] Failed to start MCP server: {e}")
         return False
+    finally:
+        with _mcp_lock:
+            _mcp_starting = False
 
 
 def stop_mcp_server():
@@ -1660,28 +1904,48 @@ def stop_mcp_server():
 
 
 def _stop_all_model_processes():
-    """Stop all model processes and clean up their log handles."""
-    global _model_processes, _active_processes, _log_handles
-    
+    """Stop all model processes and close their log handles."""
     with _proc_lock:
-        for model_id, proc_info in list(_model_processes.items()):
-            try:
-                proc = proc_info if hasattr(proc_info, "poll") else proc_info.get("process")
-                if proc and proc.poll() is None:
-                    proc.terminate()
+        items = list(_model_processes.items())
+        _model_processes.clear()
+
+    for model_id, proc_info in items:
+        try:
+            proc = proc_info if hasattr(proc_info, "poll") else proc_info.get("process")
+            if proc and proc.poll() is None:
+                if not IS_WINDOWS:
                     try:
-                        proc.wait(timeout=5)
-                    except subprocess.TimeoutExpired:
+                        pgid = os.getpgid(proc.pid)
+                        if pgid != os.getpgrp():
+                            os.killpg(pgid, signal.SIGTERM)
+                        else:
+                            proc.terminate()
+                    except OSError:
+                        proc.terminate()
+                else:
+                    proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    if not IS_WINDOWS:
+                        try:
+                            pgid = os.getpgid(proc.pid)
+                            if pgid != os.getpgrp():
+                                os.killpg(pgid, signal.SIGKILL)
+                            else:
+                                proc.kill()
+                        except OSError:
+                            proc.kill()
+                    else:
                         proc.kill()
-                        proc.wait(timeout=2)
-            except Exception as e:
-                print(f"[cleanup] Error stopping process for {model_id}: {e}")
-    
+                    proc.wait(timeout=2)
+        except Exception as e:
+            print(f"[cleanup] Error stopping process for {model_id}: {e}")
+
     with _active_processes_lock:
         _active_processes.clear()
-    
-    with _log_lock:
-        _log_handles.clear()
+
+    _close_all_log_handles()
 
 
 def _close_all_log_handles():

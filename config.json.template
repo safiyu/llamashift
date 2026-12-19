@@ -23,7 +23,6 @@
             "devices": [
                 "ROCm0"
             ],
-            "binaryPath": "/path/to/llama-server",
             "dedicated": false,
             "filename": "model-filename.gguf",
             "port": 9000,

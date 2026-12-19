@@ -1034,3 +1034,46 @@
 .toast-close:hover {
     color: var(--text-primary);
 }
+
+/* WebSocket Telemetry Stream Status Pill */
+.ws-status-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4rem;
+    font-size: 0.65rem;
+    font-weight: 700;
+    letter-spacing: 0.6px;
+}
+
+.ws-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--text-muted);
+    flex-shrink: 0;
+}
+
+.ws-status-pill.ws-live {
+    border-color: rgba(0, 255, 136, 0.3);
+    color: var(--status-online);
+}
+
+.ws-status-pill.ws-live .ws-dot {
+    background: var(--status-online);
+    box-shadow: 0 0 8px rgba(0, 255, 136, 0.6);
+}
+
+.ws-status-pill.ws-fallback {
+    border-color: rgba(245, 158, 11, 0.35);
+    color: var(--amber-neon, #f59e0b);
+}
+
+.ws-status-pill.ws-fallback .ws-dot {
+    background: var(--amber-neon, #f59e0b);
+    box-shadow: 0 0 6px rgba(245, 158, 11, 0.45);
+}
+
+.ws-status-pill.ws-connecting {
+    border-color: var(--glass-border);
+    color: var(--text-muted);
+}

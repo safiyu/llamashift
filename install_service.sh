@@ -1,4 +1,5 @@
 #!/bin/bash
+set -euo pipefail
 
 # Ensure the script is run with sudo
 if [ "$EUID" -ne 0 ]; then
@@ -6,16 +7,22 @@ if [ "$EUID" -ne 0 ]; then
   exit 1
 fi
 
-# Detect the user who ran sudo, fallback to safiyu
-USER_NAME=${SUDO_USER:-safiyu}
+# Detect the user who ran sudo, fallback to the current user
+USER_NAME="${SUDO_USER:-$(id -un)}"
 
 # Get the absolute path of the directory where this script is located
 APP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SERVICE_FILE="/etc/systemd/system/llamashift.service"
 
+if [ -x "$APP_DIR/.venv/bin/python3" ]; then
+  PYTHON_BIN="$APP_DIR/.venv/bin/python3"
+else
+  PYTHON_BIN="/usr/bin/env python3"
+fi
+
 echo "Creating systemd service file at $SERVICE_FILE..."
 
-cat <<EOF > $SERVICE_FILE
+cat <<EOF > "$SERVICE_FILE"
 [Unit]
 Description=LlamaShift Webapp
 After=network.target
@@ -23,9 +30,10 @@ After=network.target
 [Service]
 User=$USER_NAME
 WorkingDirectory=$APP_DIR
-ExecStart=/usr/bin/env python3 $APP_DIR/server.py
+ExecStart="$PYTHON_BIN" "$APP_DIR/server.py"
 Restart=always
 RestartSec=3
+Environment=PATH=/usr/local/bin:/usr/bin:/bin:/opt/rocm/bin:/usr/local/cuda/bin
 
 [Install]
 WantedBy=multi-user.target

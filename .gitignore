@@ -50,6 +50,8 @@ OrcaSAQ-2-Cyber-27B-Uncensored-GGUF
 
 # Local config (use config.json.template as a starting point)
 config.json
+config.json.*
+!config.json.template
 
 # Environment variables
 .env

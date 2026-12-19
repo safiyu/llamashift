@@ -7,7 +7,9 @@ Handles config loading/saving, environment detection, and model management.
 import json
 import os
 import platform
+import re
 import subprocess
+import tempfile
 import threading
 from collections import defaultdict
 
@@ -150,8 +152,20 @@ print(f"[env] Runtime: {RUNTIME_ENV} (systemd={HAS_SYSTEMD}, docker={IS_DOCKER},
 # ─── Config Management ─────────────────────────────────────────────────────
 def get_server_port():
     """Get the server port from config, with default fallback."""
-    config = load_config()
+    config = _CONFIG if _CONFIG is not None else load_config()
     return config.get(SERVER_PORT_KEY, 8002)
+
+
+def get_bind_host():
+    """HTTP/WS bind host: LLAMASHIFT_HOST env, then config bindHost, default 0.0.0.0."""
+    env_host = os.environ.get("LLAMASHIFT_HOST")
+    if env_host:
+        return env_host.strip()
+    if _CONFIG is not None:
+        cfg_host = _CONFIG.get("bindHost")
+        if cfg_host:
+            return str(cfg_host).strip()
+    return "0.0.0.0"
 
 
 def _port_setting(env_name, config_key, default):
@@ -196,50 +210,131 @@ def get_drain_timeout():
 CONFIG_TEMPLATE = "config.json.template"
 
 
+_APP_NAME_RE = re.compile(r"^[a-zA-Z0-9._-]+$")
+
+
+def _sanitize_app_name(app_name):
+    """Ensure appName cannot traverse outside ~/logs/."""
+    name = str(app_name or "llamashift").strip()
+    if not name or name in (".", "..") or not _APP_NAME_RE.match(name):
+        return "llamashift"
+    return name
+
+
+def _compute_log_dir(cfg):
+    app_name = _sanitize_app_name((cfg or {}).get("appName", "llamashift"))
+    return os.path.join(os.path.expanduser("~/logs"), app_name)
+
+
 def load_config():
-    """Load the full config from config.json. Falls back to template if missing."""
-    try:
-        if os.path.exists(CONFIG_FILE):
-            with open(CONFIG_FILE, "r") as f:
-                cfg = json.load(f)
+    """Load the full config from config.json.
+
+    Never overwrites an existing (even temporarily corrupt) config.json with
+    the template. Only seeds config.json from the template when the file does
+    not exist yet.
+    """
+    with _config_lock:
+        if os.path.isfile(CONFIG_FILE):
+            try:
+                with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+                    cfg = json.load(f)
+                if not isinstance(cfg, dict):
+                    raise ValueError("config root must be a JSON object")
                 print(f"[config] Loaded {len(cfg.get('models', {}))} models, mode={cfg.get('mode', 'single_port')}")
                 return cfg
-    except Exception as e:
-        print(f"[config] Failed to load config: {e}, trying template...")
+            except Exception as e:
+                print(f"[config] Failed to load {CONFIG_FILE}: {e}; preserving file on disk")
+                if isinstance(_CONFIG, dict):
+                    return dict(_CONFIG)
+                return {"mode": "single_port", "models": {}}
 
-    # Fallback: copy template to config.json if it exists
-    if os.path.exists(CONFIG_TEMPLATE):
-        print(f"[config] config.json not found — copying {CONFIG_TEMPLATE} -> {CONFIG_FILE}")
+        # File does not exist yet — seed from template if available
+        if os.path.exists(CONFIG_FILE):
+            # e.g., Docker bind mount created an empty directory for missing config.json
+            print(f"[config] {CONFIG_FILE} exists but is not a regular file; using defaults")
+            return {"mode": "single_port", "models": {}}
+
+        if os.path.isfile(CONFIG_TEMPLATE):
+            print(f"[config] {CONFIG_FILE} not found — copying {CONFIG_TEMPLATE} -> {CONFIG_FILE}")
+            try:
+                with open(CONFIG_TEMPLATE, "r", encoding="utf-8") as f:
+                    template = json.load(f)
+                _save_config_unlocked(template)
+                print(f"[config] Loaded template with {len(template.get('models', {}))} models")
+                return template
+            except Exception as e:
+                print(f"[config] Failed to load template: {e}, using defaults")
+
+        return {"mode": "single_port", "models": {}}
+
+
+def _save_config_unlocked(cfg):
+    """Write cfg atomically to CONFIG_FILE. Caller must hold _config_lock."""
+    global _config_mtime
+    config_abs = os.path.abspath(CONFIG_FILE)
+    parent = os.path.dirname(config_abs) or "."
+    os.makedirs(parent, exist_ok=True)
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=parent,
+            prefix=".config.json.",
+            suffix=".tmp",
+            delete=False,
+        ) as f:
+            tmp_path = f.name
+            json.dump(cfg, f, indent=4)
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, config_abs)
+        tmp_path = None
         try:
-            with open(CONFIG_TEMPLATE, "r") as f:
-                template = json.load(f)
-            with open(CONFIG_FILE, "w") as f:
-                json.dump(template, f, indent=4)
-            print(f"[config] Loaded template with {len(template.get('models', {}))} models")
-            return template
-        except Exception as e:
-            print(f"[config] Failed to load template: {e}, using defaults")
-
-    return {"mode": "single_port", "models": {}}
+            _config_mtime = os.path.getmtime(CONFIG_FILE)
+        except OSError:
+            pass
+        return True
+    except Exception as e:
+        print(f"[config] Failed to save config: {e}")
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+        return False
 
 
 def save_config(cfg):
-    """Persist full config back to config.json."""
-    try:
-        with open(CONFIG_FILE, "w") as f:
-            json.dump(cfg, f, indent=4)
-    except Exception as e:
-        print(f"[config] Failed to save config: {e}")
+    """Persist full config atomically back to config.json."""
+    with _config_lock:
+        return _save_config_unlocked(cfg)
 
 
 def reload_config():
-    """Reload config from file, invalidate cache, and re-init LOG_DIR."""
+    """Reload config from file in-place, invalidate cache, and update LOG_DIR."""
     global _CONFIG, _models_cache, LOG_DIR
+    new_cfg = load_config()
     with _models_lock:
-        _CONFIG = load_config()
+        if isinstance(_CONFIG, dict):
+            _CONFIG.clear()
+            _CONFIG.update(new_cfg)
+        else:
+            _CONFIG = new_cfg
         _models_cache = None
-        LOG_DIR = None  # force re-init from new appName
-    _ensure_log_dir()
+        LOG_DIR = _compute_log_dir(_CONFIG)
+        log_dir = LOG_DIR
+    try:
+        os.makedirs(log_dir, exist_ok=True)
+    except OSError as e:
+        print(f"[config] Failed to create log dir {log_dir}: {e}")
+    try:
+        if float(_CONFIG.get("idleTimeoutSeconds", 0) or 0) > 0:
+            from process import start_idle_reaper
+            start_idle_reaper()
+    except Exception:
+        pass
 
 
 def invalidate_models_cache():
@@ -251,10 +346,13 @@ def invalidate_models_cache():
 def save_mode(mode):
     """Update only the mode field and persist."""
     global _CONFIG
-    _CONFIG["mode"] = mode
-    save_config(_CONFIG)
     with _models_lock:
+        if _CONFIG is None:
+            _CONFIG = load_config()
+        _CONFIG["mode"] = mode
         invalidate_models_cache()
+        cfg_snapshot = dict(_CONFIG)
+    return save_config(cfg_snapshot)
 
 
 # ─── Model Management ──────────────────────────────────────────────────────
@@ -262,21 +360,27 @@ def _ensure_log_dir():
     """Ensure LOG_DIR is initialized from config appName."""
     global LOG_DIR
     if LOG_DIR is None:
-        app_name = load_config().get("appName", "llamashift")
-        LOG_DIR = os.path.join(os.path.expanduser("~/logs"), str(app_name))
+        cfg = _CONFIG if _CONFIG is not None else load_config()
+        LOG_DIR = _compute_log_dir(cfg)
     os.makedirs(LOG_DIR, exist_ok=True)
 
 
 def get_models():
     """Return the models dict from config, with logPath derived at runtime."""
-    global _models_cache
+    global _models_cache, LOG_DIR
     with _models_lock:
         if _models_cache is None:
-            raw = load_config().get("models", {})
+            if LOG_DIR is None:
+                LOG_DIR = _compute_log_dir(_CONFIG)
+            raw = (_CONFIG.get("models", {}) if isinstance(_CONFIG, dict)
+                   else load_config().get("models", {}))
             cache = {}
             for mid, cfg in raw.items():
+                if not isinstance(cfg, dict):
+                    continue
                 c = dict(cfg)  # shallow copy
-                c["logPath"] = os.path.join(LOG_DIR, f"{mid}.log")
+                safe_mid = os.path.basename(str(mid))
+                c["logPath"] = os.path.join(LOG_DIR, f"{safe_mid}.log")
                 cache[mid] = c
             _models_cache = cache
     return _models_cache

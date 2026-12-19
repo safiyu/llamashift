@@ -9,10 +9,13 @@ import http.server
 import json
 import os
 import re
+import shutil
+import signal
 import socket
 import socketserver
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -59,7 +62,7 @@ class SwitcherAPIHandler(http.server.BaseHTTPRequestHandler):
         pass  # Suppress default logging
 
     def version_string(self):
-        return 'llama-shift/0.1.0'
+        return f'llama-shift/{__version__}'
 
     def end_headers(self):
         self.send_header('X-Content-Type-Options', 'nosniff')
@@ -109,10 +112,131 @@ class SwitcherAPIHandler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
         return False
 
-    # Maximum request body accepted on the /v1/* gateway path. OpenAI
-    # chat payloads are tiny; this exists purely to stop an unbounded
-    # Content-Length from exhausting gateway memory.
+    # Maximum request body accepted on the /v1/* gateway path and management API.
     MAX_GATEWAY_BODY_BYTES = 64 * 1024 * 1024  # 64 MB
+    MAX_MGMT_BODY_BYTES = 16 * 1024 * 1024     # 16 MB
+    _ALLOWED_MODEL_EXTS = (".gguf", ".bin", ".mmproj")
+
+    def _default_binary_path(self):
+        return shutil.which("llama-server") or "llama-server"
+
+    def _read_request_body(self, max_bytes):
+        """Read HTTP body supporting Content-Length and Transfer-Encoding: chunked.
+
+        Returns (bytes, error_status, error_message).
+        """
+        te = (self.headers.get("Transfer-Encoding") or "").lower()
+        if "chunked" in te:
+            chunks = []
+            total = 0
+            while True:
+                line = self.rfile.readline(65536)
+                if not line:
+                    break
+                size_str = line.split(b";", 1)[0].strip()
+                if not size_str:
+                    continue
+                try:
+                    chunk_len = int(size_str, 16)
+                except ValueError:
+                    return None, 400, "Invalid chunked request encoding"
+                if chunk_len < 0:
+                    return None, 400, "Negative chunk size"
+                if chunk_len == 0:
+                    # consume trailing headers up to blank line
+                    while True:
+                        trailer = self.rfile.readline(65536)
+                        if not trailer or trailer in (b"\r\n", b"\n"):
+                            break
+                    break
+                total += chunk_len
+                if total > max_bytes:
+                    return None, 413, f"Payload exceeds {max_bytes} byte limit"
+                data = self.rfile.read(chunk_len)
+                if len(data) < chunk_len:
+                    return None, 400, "Truncated chunked request body"
+                chunks.append(data)
+                # consume trailing CRLF
+                self.rfile.readline(65536)
+            return b"".join(chunks), None, None
+
+        try:
+            content_length = int(self.headers.get("Content-Length", 0))
+        except (ValueError, TypeError):
+            return None, 400, "Invalid Content-Length header"
+        if content_length < 0:
+            return None, 400, "Negative Content-Length header"
+        if content_length > max_bytes:
+            return None, 413, f"Payload exceeds {max_bytes} byte limit"
+        if content_length == 0:
+            return b"", None, None
+        return self.rfile.read(content_length), None, None
+
+    def _read_json_body(self, path="", allow_empty=True, require_dict=True):
+        """Read and decode a JSON request body safely. Sends error response on failure."""
+        raw, err_code, err_msg = self._read_request_body(self.MAX_MGMT_BODY_BYTES)
+        if err_code is not None:
+            self.send_error_response(err_code, err_msg)
+            return None, False
+        try:
+            body = raw.decode("utf-8") if raw else ""
+        except UnicodeDecodeError:
+            self.send_error_response(400, "Request body must be valid UTF-8")
+            return None, False
+        if not body:
+            if allow_empty:
+                return {}, True
+            self.send_error_response(400, "Empty JSON request body")
+            return None, False
+        try:
+            data = json.loads(body)
+        except json.JSONDecodeError as e:
+            if path == "/api/config/raw":
+                self.send_error_response(
+                    400,
+                    f"JSON syntax error at line {e.lineno}, column {e.colno}: {e.msg}",
+                    extra={"line": e.lineno, "column": e.colno},
+                )
+            else:
+                self.send_error_response(400, "Invalid JSON body")
+            return None, False
+        except ValueError:
+            self.send_error_response(400, "Invalid JSON body")
+            return None, False
+        if require_dict and not isinstance(data, dict):
+            self.send_error_response(400, "JSON request body must be an object")
+            return None, False
+        return data, True
+
+    def _csrf_ok(self, path):
+        """Reject obvious browser cross-site / simple-request CSRF attempts on mutating /api/* routes."""
+        if not path.startswith("/api/"):
+            return True
+        allowed_origins = {"http://localhost:9007", "http://127.0.0.1:9007"}
+        origin = (self.headers.get("Origin") or "").strip()
+        host = (self.headers.get("Host") or "").strip()
+        sec_fetch_site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+
+        if sec_fetch_site == "cross-site" and origin not in allowed_origins:
+            self.send_error_response(403, "Cross-site request blocked")
+            return False
+
+        if origin and origin not in allowed_origins:
+            try:
+                parsed = urllib.parse.urlparse(origin)
+                origin_host = parsed.netloc
+            except Exception:
+                origin_host = ""
+            if not host or origin_host != host:
+                self.send_error_response(403, "Forbidden origin")
+                return False
+
+        if self.command in ("POST", "PUT", "PATCH"):
+            ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+            if ctype in ("text/plain", "application/x-www-form-urlencoded", "multipart/form-data"):
+                self.send_error_response(415, "Unsupported Content-Type; use application/json")
+                return False
+        return True
 
     def _dispatch_gateway_proxy(self, path, query):
         """Route /v1/* (and legacy /models) through the OpenAI proxy.
@@ -126,21 +250,12 @@ class SwitcherAPIHandler(http.server.BaseHTTPRequestHandler):
 
         body = b""
         if self.command in ("POST", "PUT", "PATCH"):
-            try:
-                content_length = int(self.headers.get("Content-Length", 0))
-            except (ValueError, TypeError):
-                self.send_error_response(400, "Invalid Content-Length header")
+            body, err_code, err_msg = SwitcherAPIHandler._read_request_body(
+                self, self.MAX_GATEWAY_BODY_BYTES
+            )
+            if err_code is not None:
+                self.send_error_response(err_code, err_msg)
                 return True
-            if content_length < 0:
-                self.send_error_response(400, "Negative Content-Length header")
-                return True
-            if content_length > self.MAX_GATEWAY_BODY_BYTES:
-                self.send_error_response(
-                    413,
-                    f"Payload exceeds {self.MAX_GATEWAY_BODY_BYTES} byte limit")
-                return True
-            if content_length > 0:
-                body = self.rfile.read(content_length)
 
         try:
             proxy.handle_request(self, self.command, path, query, body)
@@ -200,6 +315,8 @@ class SwitcherAPIHandler(http.server.BaseHTTPRequestHandler):
             self.handle_api_hub_downloads()
         elif path == "/api/vram/estimate":
             self.handle_api_vram_estimate(query)
+        elif path == "/api/benchmarks":
+            self.handle_api_benchmarks(query)
         else:
             self.serve_static(path)
 
@@ -209,29 +326,20 @@ class SwitcherAPIHandler(http.server.BaseHTTPRequestHandler):
 
         if not self._management_auth_ok(path):
             return
+        if not self._csrf_ok(path):
+            return
 
         if path == "/api/config/raw":
-            content_length = int(self.headers.get('Content-Length', 0))
-            body = self.rfile.read(content_length).decode('utf-8')
-            try:
-                data = json.loads(body) if body else {}
-            except json.JSONDecodeError as e:
-                self.send_error_response(
-                    400,
-                    f"JSON syntax error at line {e.lineno}, column {e.colno}: {e.msg}",
-                    extra={"line": e.lineno, "column": e.colno}
-                )
-                return
-            except ValueError:
-                self.send_error_response(400, "Invalid JSON body")
+            data, ok = self._read_json_body(path=path, allow_empty=False, require_dict=False)
+            if not ok:
                 return
             self.handle_api_config_raw_post(data)
         elif path.startswith("/api/models/"):
-            model_id = path[len("/api/models/"):]
+            model_id = urllib.parse.unquote(path[len("/api/models/"):])
             if model_id:
-                content_length = int(self.headers.get('Content-Length', 0))
-                body = self.rfile.read(content_length).decode('utf-8')
-                data = json.loads(body)
+                data, ok = self._read_json_body(path=path, allow_empty=False, require_dict=True)
+                if not ok:
+                    return
                 self.handle_api_model_put(model_id, data)
             else:
                 self.send_error_response(400, "Missing model id")
@@ -244,14 +352,12 @@ class SwitcherAPIHandler(http.server.BaseHTTPRequestHandler):
 
         if not self._management_auth_ok(path):
             return
+        if not self._csrf_ok(path):
+            return
 
         if path == "/api/models":
-            content_length = int(self.headers.get('Content-Length', 0))
-            body = self.rfile.read(content_length).decode('utf-8')
-            try:
-                data = json.loads(body)
-            except ValueError:
-                self.send_error_response(400, "Invalid JSON body")
+            data, ok = self._read_json_body(path=path, allow_empty=False, require_dict=True)
+            if not ok:
                 return
             self.handle_api_model_patch(data)
         else:
@@ -262,6 +368,8 @@ class SwitcherAPIHandler(http.server.BaseHTTPRequestHandler):
         path = parsed_url.path
 
         if not self._management_auth_ok(path):
+            return
+        if not self._csrf_ok(path):
             return
 
         if path == "/api/models":
@@ -285,30 +393,17 @@ class SwitcherAPIHandler(http.server.BaseHTTPRequestHandler):
 
         if not self._management_auth_ok(path):
             return
+        if not self._csrf_ok(path):
+            return
 
         if path in ["/api/start", "/api/stop", "/api/stop_all", "/api/start_all",
                     "/api/config", "/api/config/raw", "/api/mcp", "/api/restart",
-                    "/api/models", "/api/models/import"]:
-            content_length = int(self.headers.get('Content-Length', 0))
-            body = self.rfile.read(content_length).decode('utf-8')
-
-            data = {}
-            if body:
-                try:
-                    data = json.loads(body)
-                except json.JSONDecodeError as e:
-                    if path == "/api/config/raw":
-                        self.send_error_response(
-                            400,
-                            f"JSON syntax error at line {e.lineno}, column {e.colno}: {e.msg}",
-                            extra={"line": e.lineno, "column": e.colno}
-                        )
-                        return
-                    self.send_error_response(400, "Invalid JSON body")
-                    return
-                except ValueError:
-                    self.send_error_response(400, "Invalid JSON body")
-                    return
+                    "/api/models", "/api/models/import", "/api/benchmark"]:
+            require_dict = path != "/api/config/raw"
+            allow_empty = path not in ("/api/config/raw", "/api/models", "/api/models/import", "/api/benchmark")
+            data, ok = self._read_json_body(path=path, allow_empty=allow_empty, require_dict=require_dict)
+            if not ok:
+                return
 
             handler_map = {
                 "/api/start": lambda d: self.handle_api_start(d),
@@ -321,6 +416,7 @@ class SwitcherAPIHandler(http.server.BaseHTTPRequestHandler):
                 "/api/restart": lambda d: self.handle_api_restart(),
                 "/api/models": lambda d: self.handle_api_models_post(d),
                 "/api/models/import": lambda d: self.handle_api_models_import_post(d),
+                "/api/benchmark": lambda d: self.handle_api_benchmark(d),
             }
             handler = handler_map.get(path)
             if handler:
@@ -333,8 +429,13 @@ class SwitcherAPIHandler(http.server.BaseHTTPRequestHandler):
         if path == "/":
             path = "/index.html"
 
-        local_path = os.path.abspath(os.path.join(STATIC_DIR, path.lstrip("/")))
-        if not local_path.startswith(STATIC_DIR):
+        real_static = os.path.realpath(STATIC_DIR)
+        local_path = os.path.realpath(os.path.join(real_static, path.lstrip("/")))
+        try:
+            contained = os.path.commonpath([real_static, local_path]) == real_static
+        except ValueError:
+            contained = False
+        if not contained:
             self.send_error_response(403, "Forbidden")
             return
         if not os.path.exists(local_path) or os.path.isdir(local_path):
@@ -390,24 +491,35 @@ class SwitcherAPIHandler(http.server.BaseHTTPRequestHandler):
         mp = master_port if master_port is not None else port
         model_path = os.path.join(os.path.expanduser(data_dir), model_cfg["filename"])
 
-        n_parallel = model_cfg.get("nParallel", 1)
+        n_parallel = model_cfg.get("nParallel", DEFAULT_RUNTIME_PARAMS["nParallel"])
         n_gpu_layers = model_cfg.get("nGpuLayers", DEFAULT_RUNTIME_PARAMS["nGpuLayers"])
-        devices_list = model_cfg.get("devices", ["ROCm0"])
-        device_str = ",".join(devices_list)
+        ctx_size = model_cfg.get("ctxSize", DEFAULT_RUNTIME_PARAMS["ctxSize"])
+        raw_devices = model_cfg.get("devices")
+        devices_list = [str(d) for d in raw_devices if d] if isinstance(raw_devices, list) else ["ROCm0"]
+        device_str = ",".join(devices_list) if devices_list else "CPU0"
+
+        try:
+            from config import _CONFIG as _live_cfg
+        except Exception:
+            _live_cfg = {}
+        upstream_host = (_live_cfg or {}).get("upstreamHost") or (
+            "127.0.0.1" if (_live_cfg or {}).get("openAiApiKey") else "0.0.0.0"
+        )
 
         cmd_args = [
             binary_path,
             "--model", model_path,
             "--device", device_str,
             "-ngl", str(n_gpu_layers),
-            "--ctx-size", str(model_cfg["ctxSize"]),
+            "--ctx-size", str(ctx_size),
             "-np", str(n_parallel),
             "--port", str(port),
-            "--host", "0.0.0.0",
+            "--host", str(upstream_host),
         ]
 
         # ── KV-cache quantization (per-model kvQuant: f16 | q8_0 | q4_0) ──
-        extra_args = model_cfg.get("extraArgs") or []
+        raw_extra = model_cfg.get("extraArgs")
+        extra_args = [str(a) for a in raw_extra] if isinstance(raw_extra, list) else []
         extra_has_ctk = any(a in ("--cache-type-k", "-ctk") for a in extra_args)
         extra_has_fa = any(a in ("--flash-attn", "-fa") for a in extra_args)
 
@@ -444,12 +556,13 @@ class SwitcherAPIHandler(http.server.BaseHTTPRequestHandler):
                 print(f"[start] Warning: draft model not found at {draft_path} "
                       f"(skipping speculative decoding)")
 
-        if "mmproj" in model_cfg:
-            mmproj_path = os.path.join(os.path.expanduser(data_dir), model_cfg["mmproj"])
+        mmproj_val = model_cfg.get("mmproj")
+        if mmproj_val and str(mmproj_val).strip():
+            mmproj_path = os.path.join(os.path.expanduser(data_dir), str(mmproj_val).strip())
             cmd_args.extend(["--mmproj", mmproj_path])
 
-        if "extraArgs" in model_cfg:
-            cmd_args.extend(model_cfg["extraArgs"])
+        if extra_args:
+            cmd_args.extend(extra_args)
 
         return cmd_args, model_path
 
@@ -467,55 +580,6 @@ class SwitcherAPIHandler(http.server.BaseHTTPRequestHandler):
                 _sock.close()
             time.sleep(0.5)
         print(f"[port] Port {port} still in use after {timeout}s, proceeding anyway")
-
-    @staticmethod
-    def _cleanup_model_state(model_id, running, mode, master_port):
-        """Kill a model process and remove it from all tracked state dicts.
-
-        Returns the pid that was killed (or None).
-        """
-        from process import _cleanup_stale_tracked_processes, get_running_servers, is_llama_server
-        from process import _model_processes, _proc_lock, _active_processes, _active_processes_lock
-
-        _cleanup_stale_tracked_processes()
-        running = running if running is not None else get_running_servers()
-
-        pid = None
-        if mode == "multi_port":
-            port = model_id  # caller passes model_id as key into `running`
-            if port in running:
-                pid = running[port]["pid"]
-        else:
-            # single_port: find pid matching model_id
-            with _proc_lock:
-                for mid, proc in list(_model_processes.items()):
-                    if mid == model_id and is_llama_server(proc.pid):
-                        pid = proc.pid
-                        break
-
-        if pid and is_llama_server(pid):
-            try:
-                if IS_WINDOWS:
-                    subprocess.run(["taskkill", "/F", "/PID", str(pid)],
-                                   capture_output=True, timeout=10)
-                else:
-                    os.kill(pid, signal.SIGTERM)
-                time.sleep(0.3)
-                try:
-                    os.kill(pid, 0)
-                    if IS_WINDOWS:
-                        subprocess.run(["taskkill", "/F", "/PID", str(pid)],
-                                       capture_output=True, timeout=10)
-                except ProcessLookupError:
-                    pass
-            except Exception:
-                pass
-
-        with _proc_lock:
-            _model_processes.pop(model_id, None)
-            with _active_processes_lock:
-                _active_processes.discard(model_id)
-        return pid
 
     def _spawn_model(self, model_id, target_model, binary_path, data_dir, port,
                      is_single_port):
@@ -567,7 +631,13 @@ class SwitcherAPIHandler(http.server.BaseHTTPRequestHandler):
 
             log_file = open(target_model["logPath"], "w", buffering=1)
             with _log_lock:
+                old_handle = _log_handles.get(model_id)
                 _log_handles[model_id] = log_file
+            if old_handle:
+                try:
+                    old_handle.close()
+                except OSError:
+                    pass
 
             proc_kwargs = {
                 "stdout": log_file,
@@ -634,10 +704,13 @@ class SwitcherAPIHandler(http.server.BaseHTTPRequestHandler):
 
     def handle_api_config_get(self):
         from config import _CONFIG, get_global_mode, get_ws_port, get_mcp_port
-        binary_path = _CONFIG.get("binaryPath",
-                                  "/home/safiyu/llama.cpp/build/bin/llama-server")
+        binary_path = _CONFIG.get("binaryPath") or self._default_binary_path()
         data_dir = _CONFIG.get("dataDir", "~/models")
         expanded_data_dir = os.path.expanduser(data_dir)
+        try:
+            data_dir_models = sorted(os.listdir(expanded_data_dir)) if os.path.isdir(expanded_data_dir) else []
+        except OSError:
+            data_dir_models = []
 
         self.send_json_response({
             "mode": get_global_mode(),
@@ -653,8 +726,7 @@ class SwitcherAPIHandler(http.server.BaseHTTPRequestHandler):
                             and os.access(binary_path, os.X_OK),
             "dataDir": data_dir,
             "dataDirExists": os.path.isdir(expanded_data_dir),
-            "dataDirModels": (sorted(os.listdir(expanded_data_dir))
-                              if os.path.isdir(expanded_data_dir) else []),
+            "dataDirModels": data_dir_models,
             "runtimeEnv": RUNTIME_ENV,
             "hasSystemd": HAS_SYSTEMD,
             "isDocker": IS_DOCKER,
@@ -673,6 +745,11 @@ class SwitcherAPIHandler(http.server.BaseHTTPRequestHandler):
 
         old_mode = get_global_mode()
         save_mode(new_mode)
+        try:
+            import telemetry
+            telemetry.schedule_immediate_telemetry()
+        except Exception:
+            pass
 
         from process import get_running_servers
         running = get_running_servers()
@@ -741,26 +818,43 @@ class SwitcherAPIHandler(http.server.BaseHTTPRequestHandler):
         if not isinstance(parsed_config, dict):
             self.send_error_response(400, "Configuration root must be a JSON object")
             return
+        if not parsed_config:
+            self.send_error_response(400, "Configuration cannot be empty")
+            return
         if "models" in parsed_config and not isinstance(parsed_config["models"], dict):
             self.send_error_response(400, "Configuration 'models' field must be an object")
             return
+        if "appName" in parsed_config:
+            app_name = str(parsed_config["appName"] or "")
+            if not app_name or app_name in (".", "..") or not re.match(r"^[a-zA-Z0-9._-]+$", app_name):
+                self.send_error_response(400, "Configuration 'appName' contains invalid characters")
+                return
 
         config_path = os.path.abspath(CONFIG_FILE)
         config_bak = config_path + ".bak"
-        config_tmp = config_path + ".tmp"
+        config_tmp = None
 
+        from config import _config_lock
         try:
-            if os.path.exists(config_path):
-                shutil.copy2(config_path, config_bak)
+            with _config_lock:
+                parent_dir = os.path.dirname(config_path) or "."
+                os.makedirs(parent_dir, exist_ok=True)
+                if os.path.exists(config_path):
+                    shutil.copy2(config_path, config_bak)
 
-            with open(config_tmp, "w", encoding="utf-8") as f:
-                f.write(raw_content)
-                if not raw_content.endswith("\n"):
-                    f.write("\n")
-                f.flush()
-                os.fsync(f.fileno())
+                with tempfile.NamedTemporaryFile(
+                    mode="w", encoding="utf-8", dir=parent_dir,
+                    prefix=".config.json.", suffix=".tmp", delete=False,
+                ) as f:
+                    config_tmp = f.name
+                    f.write(raw_content)
+                    if not raw_content.endswith("\n"):
+                        f.write("\n")
+                    f.flush()
+                    os.fsync(f.fileno())
 
-            os.replace(config_tmp, config_path)
+                os.replace(config_tmp, config_path)
+                config_tmp = None
             reload_config()
 
             self.send_json_response({
@@ -768,7 +862,7 @@ class SwitcherAPIHandler(http.server.BaseHTTPRequestHandler):
                 "message": "Configuration saved and applied successfully"
             })
         except Exception as e:
-            if os.path.exists(config_tmp):
+            if config_tmp and os.path.exists(config_tmp):
                 try:
                     os.remove(config_tmp)
                 except OSError:
@@ -821,7 +915,8 @@ class SwitcherAPIHandler(http.server.BaseHTTPRequestHandler):
                 if current_pid:
                     cmdline = get_process_cmdline(current_pid)
                     filename = cfg.get("filename", "")
-                    if filename and filename in cmdline:
+                    from process import _cmdline_matches_model_file
+                    if filename and _cmdline_matches_model_file(cmdline, filename):
                         is_running = True
                         pid = current_pid
             else:
@@ -829,7 +924,7 @@ class SwitcherAPIHandler(http.server.BaseHTTPRequestHandler):
                 if effective_port in running:
                     candidate_pid = running[effective_port]["pid"]
                     cmdline = get_process_cmdline(candidate_pid)
-                    is_running = _process_matches_model(cmdline, cfg, model_id)
+                    is_running = _process_matches_model(cmdline, cfg, model_id, expected_port=effective_port)
                     pid = candidate_pid if is_running else None
 
             if not is_running:
@@ -884,14 +979,15 @@ class SwitcherAPIHandler(http.server.BaseHTTPRequestHandler):
                 if current_pid:
                     cmdline = get_process_cmdline(current_pid)
                     filename = cfg.get("filename", "")
-                    if filename and filename in cmdline:
+                    from process import _cmdline_matches_model_file
+                    if filename and _cmdline_matches_model_file(cmdline, filename):
                         is_running = True
                         pid = current_pid
             else:
                 if port in running:
                     candidate_pid = running[port]["pid"]
                     cmdline = get_process_cmdline(candidate_pid)
-                    is_running = _process_matches_model(cmdline, cfg, model_id)
+                    is_running = _process_matches_model(cmdline, cfg, model_id, expected_port=port)
                     pid = candidate_pid if is_running else None
 
             stats = {"cpu": 0.0, "mem": 0.0, "uptime": "Unknown"}
@@ -905,6 +1001,13 @@ class SwitcherAPIHandler(http.server.BaseHTTPRequestHandler):
                     from process import touch_model_activity
                     touch_model_activity(model_id, eff_port, pid)
 
+            last_bench = None
+            try:
+                import benchmark
+                last_bench = benchmark.get_latest_benchmark(model_id)
+            except Exception:
+                last_bench = None
+
             status_list.append({
                 **cfg,
                 "effectivePort": eff_port,
@@ -914,6 +1017,7 @@ class SwitcherAPIHandler(http.server.BaseHTTPRequestHandler):
                 "memory": stats["mem"],
                 "uptime": stats["uptime"],
                 "context": context_stats,
+                "lastBenchmark": last_bench,
             })
 
         mcp_running = False
@@ -951,7 +1055,12 @@ class SwitcherAPIHandler(http.server.BaseHTTPRequestHandler):
     def handle_api_logs(self, query):
         from config import MODELS
         model_id = query.get("model", [None])[0]
-        lines_count = int(query.get("lines", [100])[0])
+        try:
+            lines_count = int(query.get("lines", [100])[0])
+        except (ValueError, TypeError):
+            self.send_error_response(400, "Invalid 'lines' parameter; must be an integer")
+            return
+        lines_count = max(1, min(lines_count, 5000))
 
         if not model_id or model_id not in MODELS:
             self.send_error_response(400,
@@ -1044,9 +1153,10 @@ class SwitcherAPIHandler(http.server.BaseHTTPRequestHandler):
             if p not in running:
                 continue
             cmdline = get_process_cmdline(running[p]["pid"])
+            from process import _cmdline_matches_model_file
             for mid, cfg in MODELS.items():
                 fname = cfg.get("filename", "")
-                if fname and fname in cmdline:
+                if fname and _cmdline_matches_model_file(cmdline, fname):
                     ids.append(mid)
                     break
         return ids
@@ -1107,26 +1217,26 @@ class SwitcherAPIHandler(http.server.BaseHTTPRequestHandler):
     def handle_api_start(self, data):
         """POST /api/start: swap in a model; swap marks are released once the new model is healthy."""
         from process import end_swap
-        swap_ports = []
+        swap_tokens = {}
         handoff = []
         try:
-            self._start_model(data, swap_ports, handoff)
+            self._start_model(data, swap_tokens, handoff)
         finally:
             if not handoff:
-                for p in swap_ports:
-                    end_swap(p)
+                for p, tok in swap_tokens.items():
+                    end_swap(p, tok)
 
-    def _start_model(self, data, swap_ports, handoff):
+    def _start_model(self, data, swap_tokens, handoff):
         from config import MODELS, _CONFIG, get_global_mode
         from process import (
-            get_process_cmdline, _process_matches_model,
             _cleanup_stale_tracked_processes, _model_processes, _proc_lock,
-            _active_processes, _active_processes_lock, start_mcp_server,
-            _log_handles, _log_lock, drain_and_kill, end_swap_when_healthy,
+            _active_processes, _active_processes_lock,
+            _log_handles, _log_lock, begin_swap, drain_and_kill,
+            end_swap_when_healthy, clear_model_activity,
         )
 
         def kill_for_swap(swap_port, pid):
-            swap_ports.append(swap_port)
+            swap_tokens[swap_port] = begin_swap(swap_port, model_id, restart)
             return drain_and_kill(swap_port, pid, model_id, restart)
 
         model_id = data.get("model")
@@ -1139,10 +1249,7 @@ class SwitcherAPIHandler(http.server.BaseHTTPRequestHandler):
         target_model = MODELS[model_id]
         stopped_some = []
 
-        binary_path = target_model.get(
-            "binaryPath") or _CONFIG.get(
-            "binaryPath",
-            "/home/safiyu/llama.cpp/build/bin/llama-server")
+        binary_path = target_model.get("binaryPath") or _CONFIG.get("binaryPath") or self._default_binary_path()
         data_dir = _CONFIG.get("dataDir", "~/models")
 
         # Validate before stopping anything, so a bad request never kills the running model
@@ -1163,110 +1270,139 @@ class SwitcherAPIHandler(http.server.BaseHTTPRequestHandler):
             self.send_error_response(400, f"Model file not found: {model_path}")
             return
 
-        pre_running = self._get_running_servers()
-        outgoing_ids = self._predict_outgoing_ids(mode, target_model, pre_running)
-        restart = model_id in outgoing_ids
-        warnings, vram_info = self._vram_check(model_id, target_model, outgoing_ids)
-        if warnings:
-            print(f"[vram] {' '.join(warnings)}")
-            if _CONFIG.get("strictVram", False) and not data.get("force", False):
-                self.send_error_response(
-                    409,
-                    warnings[0] + " Send \"force\": true to start anyway, or set strictVram to false.",
-                    extra={"warnings": warnings, **vram_info},
-                )
+        master_port = int(_CONFIG.get("masterPort", 9000))
+        is_dedicated = bool(target_model.get("dedicated", False))
+        lock_port = int(target_model.get("port", master_port)) if (mode != "single_port" or is_dedicated) else master_port
+
+        with proxy.get_port_lock(lock_port):
+            pre_running = self._get_running_servers()
+            outgoing_ids = self._predict_outgoing_ids(mode, target_model, pre_running)
+            restart = model_id in outgoing_ids
+            warnings, vram_info = self._vram_check(model_id, target_model, outgoing_ids)
+            if warnings:
+                print(f"[vram] {' '.join(warnings)}")
+                if _CONFIG.get("strictVram", False) and not data.get("force", False):
+                    self.send_error_response(
+                        409,
+                        warnings[0] + " Send \"force\": true to start anyway, or set strictVram to false.",
+                        extra={"warnings": warnings, **vram_info},
+                    )
+                    return
+
+            if mode == "single_port":
+                target_port = lock_port
+                _cleanup_stale_tracked_processes()
+                running = self._get_running_servers()
+
+                if is_dedicated:
+                    if target_port in running:
+                        existing_pid = running[target_port]["pid"]
+                        if kill_for_swap(target_port, existing_pid):
+                            with _proc_lock:
+                                for mid, p in list(_model_processes.items()):
+                                    try:
+                                        if p.pid == existing_pid:
+                                            if mid not in stopped_some:
+                                                stopped_some.append(mid)
+                                            _model_processes.pop(mid, None)
+                                            with _active_processes_lock:
+                                                _active_processes.discard(mid)
+                                            clear_model_activity(mid)
+                                    except Exception:
+                                        pass
+                    ports_to_wait = [target_port]
+                else:
+                    for _port, _info in list(running.items()):
+                        is_other_dedicated = any(
+                            mcfg.get("dedicated") and mcfg.get("port") == _port
+                            for mcfg in MODELS.values()
+                        )
+                        if is_other_dedicated:
+                            continue  # preserve dedicated models on other GPUs
+
+                        existing_pid = _info["pid"]
+                        if kill_for_swap(_port, existing_pid):
+                            with _proc_lock:
+                                for mid, p in list(_model_processes.items()):
+                                    try:
+                                        if p.pid == existing_pid:
+                                            if mid not in stopped_some:
+                                                stopped_some.append(mid)
+                                            _model_processes.pop(mid, None)
+                                            with _active_processes_lock:
+                                                _active_processes.discard(mid)
+                                            clear_model_activity(mid)
+                                    except Exception:
+                                        pass
+                    ports_to_wait = [
+                        p for p in running.keys()
+                        if not any(m.get("dedicated") and m.get("port") == p for m in MODELS.values())
+                    ]
+
+                if ports_to_wait:
+                    for p in ports_to_wait:
+                        self._wait_for_port_free(p)
+
+                if not is_dedicated:
+                    with _proc_lock:
+                        for mid in list(_model_processes.keys()):
+                            if not MODELS.get(mid, {}).get("dedicated"):
+                                _model_processes.pop(mid, None)
+                                with _active_processes_lock:
+                                    _active_processes.discard(mid)
+                                clear_model_activity(mid)
+                    with _log_lock:
+                        for mid in list(_log_handles.keys()):
+                            if not MODELS.get(mid, {}).get("dedicated"):
+                                handle = _log_handles.pop(mid, None)
+                                if handle:
+                                    try:
+                                        handle.close()
+                                    except OSError:
+                                        pass
+
+                port = target_port
+            else:
+                running = self._get_running_servers()
+                port = target_model["port"]
+                if port in running:
+                    pid = running[port]["pid"]
+                    owner_id = model_id
+                    for other_id, other_cfg in MODELS.items():
+                        if other_cfg.get("port") == port:
+                            owner_id = other_id
+                            break
+                    if kill_for_swap(port, pid):
+                        stopped_some.append(owner_id)
+                        with _proc_lock:
+                            _model_processes.pop(owner_id, None)
+                            with _active_processes_lock:
+                                _active_processes.discard(owner_id)
+                        clear_model_activity(owner_id)
+
+            if stopped_some:
+                self._wait_for_port_free(port)
+
+            proc, _ = self._spawn_model(model_id, target_model, binary_path,
+                                        data_dir, port, mode == "single_port")
+            if proc is None:
                 return
 
-        if mode == "single_port":
-            master_port = _CONFIG.get("masterPort", 9000)
-            is_dedicated = target_model.get("dedicated", False)
-            target_port = target_model.get("port", master_port) if is_dedicated else master_port
+            if swap_tokens:
+                end_swap_when_healthy(
+                    list(swap_tokens.keys()),
+                    port,
+                    int(_CONFIG.get("coldStartTimeoutSeconds", 120)),
+                    proc=proc,
+                    tokens=dict(swap_tokens),
+                )
+                handoff.append(True)
 
-            _cleanup_stale_tracked_processes()
-            running = self._get_running_servers()
-
-            if is_dedicated:
-                if target_port in running:
-                    existing_pid = running[target_port]["pid"]
-                    if kill_for_swap(target_port, existing_pid):
-                        with _proc_lock:
-                            for mid, p in list(_model_processes.items()):
-                                try:
-                                    if p.pid == existing_pid:
-                                        if mid not in stopped_some:
-                                            stopped_some.append(mid)
-                                        _model_processes.pop(mid, None)
-                                except Exception:
-                                    pass
-                ports_to_wait = [target_port]
-            else:
-                for _port, _info in list(running.items()):
-                    is_other_dedicated = False
-                    for mid, mcfg in MODELS.items():
-                        if mcfg.get("dedicated") and mcfg.get("port") == _port:
-                            is_other_dedicated = True
-                            break
-                    if is_other_dedicated:
-                        continue  # preserve dedicated models on other GPUs
-
-                    existing_pid = _info["pid"]
-                    if kill_for_swap(_port, existing_pid):
-                        with _proc_lock:
-                            for mid, p in list(_model_processes.items()):
-                                try:
-                                    if p.pid == existing_pid:
-                                        if mid not in stopped_some:
-                                            stopped_some.append(mid)
-                                        _model_processes.pop(mid, None)
-                                except Exception:
-                                    pass
-                ports_to_wait = [p for p in running.keys() if not any(m.get("dedicated") and m.get("port") == p for m in MODELS.values())]
-
-            if ports_to_wait:
-                for p in ports_to_wait:
-                    self._wait_for_port_free(p)
-
-            if not is_dedicated:
-                with _proc_lock:
-                    for mid in list(_model_processes.keys()):
-                        if not MODELS.get(mid, {}).get("dedicated"):
-                            _model_processes.pop(mid, None)
-                with _log_lock:
-                    for mid in list(_log_handles.keys()):
-                        if not MODELS.get(mid, {}).get("dedicated"):
-                            handle = _log_handles.pop(mid, None)
-                            if handle:
-                                try:
-                                    handle.close()
-                                except OSError:
-                                    pass
-
-            port = target_port
-        else:
-            running = self._get_running_servers()
-            port = target_model["port"]
-            if port in running:
-                for other_id, other_cfg in MODELS.items():
-                    if other_id == model_id:
-                        continue
-                    if other_cfg["port"] == port and port in running:
-                        pid = running[port]["pid"]
-                        if kill_for_swap(port, pid):
-                            stopped_some.append(other_id)
-                            break
-
-        if stopped_some:
-            self._wait_for_port_free(port)
-
-        proc, _ = self._spawn_model(model_id, target_model, binary_path,
-                                    data_dir, port, mode == "single_port")
-        if proc is None:
-            return
-
-        if swap_ports:
-            end_swap_when_healthy(
-                list(swap_ports), port, int(_CONFIG.get("coldStartTimeoutSeconds", 120)))
-            handoff.append(True)
+        try:
+            import telemetry
+            telemetry.schedule_immediate_telemetry()
+        except Exception:
+            pass
 
         self.send_json_response({
             "success": True,
@@ -1357,6 +1493,11 @@ class SwitcherAPIHandler(http.server.BaseHTTPRequestHandler):
                         log_handle.close()
                     except OSError:
                         pass
+            try:
+                import telemetry
+                telemetry.schedule_immediate_telemetry()
+            except Exception:
+                pass
             self.send_json_response({
                 "success": True,
                 "message": f"Stopped model {actual_model_id or model_id}.",
@@ -1368,8 +1509,10 @@ class SwitcherAPIHandler(http.server.BaseHTTPRequestHandler):
     def handle_api_stop_all(self):
         from config import MODELS
         from process import (
-            get_running_servers, kill_process, _model_processes, _proc_lock,
-            _active_processes, _active_processes_lock, _log_handles, _log_lock,
+            kill_process, _model_processes, _proc_lock,
+            _active_processes, _active_processes_lock,
+            _close_all_log_handles, _cleanup_stale_tracked_processes,
+            clear_model_activity,
         )
 
         running = self._get_running_servers()
@@ -1380,21 +1523,21 @@ class SwitcherAPIHandler(http.server.BaseHTTPRequestHandler):
             if kill_process(pid):
                 stopped_pids.append(pid)
 
-        with _log_lock:
-            model_by_port = {cfg["port"]: mid for mid, cfg in MODELS.items()}
-            for pid in stopped_pids:
-                for port, mid in model_by_port.items():
-                    try:
-                        if running[port]["pid"] == pid:
-                            handle = _log_handles.pop(mid, None)
-                            if handle:
-                                try:
-                                    handle.close()
-                                except OSError:
-                                    pass
-                            break
-                    except (KeyError, TypeError):
-                        pass
+        # Clean up all tracking and close all log handles BEFORE responding
+        _close_all_log_handles()
+        with _proc_lock:
+            _model_processes.clear()
+        with _active_processes_lock:
+            _active_processes.clear()
+        _cleanup_stale_tracked_processes()
+        for mid in MODELS:
+            clear_model_activity(mid)
+
+        try:
+            import telemetry
+            telemetry.schedule_immediate_telemetry()
+        except Exception:
+            pass
 
         self.send_json_response({
             "success": True,
@@ -1402,27 +1545,12 @@ class SwitcherAPIHandler(http.server.BaseHTTPRequestHandler):
             "stopped_pids": stopped_pids,
         })
 
-        with _proc_lock:
-            model_by_port = {cfg["port"]: mid for mid, cfg in MODELS.items()}
-            for pid in stopped_pids:
-                for port, mid in model_by_port.items():
-                    try:
-                        if running[port]["pid"] == pid:
-                            _model_processes.pop(mid, None)
-                            break
-                    except (KeyError, TypeError):
-                        pass
-
-        from process import _cleanup_stale_tracked_processes, clear_model_activity
-        _cleanup_stale_tracked_processes()
-        for mid in MODELS:
-            clear_model_activity(mid)
-
     def handle_api_start_all(self, data):
         from config import MODELS, _CONFIG, get_global_mode
         from process import (
             _model_processes, _proc_lock, _active_processes,
             _active_processes_lock, _log_handles, _log_lock,
+            touch_model_activity,
         )
 
         mode = get_global_mode()
@@ -1438,21 +1566,22 @@ class SwitcherAPIHandler(http.server.BaseHTTPRequestHandler):
         started = []
         failed = []
 
-        binary_path = _CONFIG.get(
-            "binaryPath",
-            "/home/safiyu/llama.cpp/build/bin/llama-server")
+        default_binary = _CONFIG.get("binaryPath") or self._default_binary_path()
         data_dir = _CONFIG.get("dataDir", "~/models")
-
-        # Validate binary once
-        if not os.path.isfile(binary_path):
-            self.send_error_response(
-                400,
-                f"Binary not found: {binary_path}. "
-                f"Please check config.json 'binaryPath' or build llama.cpp.")
-            return
+        running = self._get_running_servers()
 
         for model_id, cfg in MODELS.items():
             port = cfg["port"]
+            if port in running:
+                continue
+
+            model_binary = cfg.get("binaryPath") or default_binary
+            if not os.path.isfile(model_binary) or not os.access(model_binary, os.X_OK):
+                failed.append(
+                    {"model": model_id,
+                     "reason": f"Binary not found or not executable: {model_binary}"})
+                continue
+
             model_path = os.path.join(
                 os.path.expanduser(data_dir), cfg["filename"])
 
@@ -1462,13 +1591,22 @@ class SwitcherAPIHandler(http.server.BaseHTTPRequestHandler):
                      "reason": f"Model file not found: {model_path}"})
                 continue
 
-            model_binary = cfg.get("binaryPath") or binary_path
             cmd_args, _ = self._build_cmd(cfg, model_binary, data_dir, port)
 
+            log_file = None
             try:
+                log_dir = os.path.dirname(cfg["logPath"])
+                if log_dir:
+                    os.makedirs(log_dir, exist_ok=True)
                 log_file = open(cfg["logPath"], "w", buffering=1)
                 with _log_lock:
+                    old_handle = _log_handles.get(model_id)
                     _log_handles[model_id] = log_file
+                if old_handle:
+                    try:
+                        old_handle.close()
+                    except OSError:
+                        pass
 
                 from process import get_process_env
                 proc_kwargs = {
@@ -1480,19 +1618,31 @@ class SwitcherAPIHandler(http.server.BaseHTTPRequestHandler):
                     proc_kwargs["start_new_session"] = True
 
                 proc = subprocess.Popen(cmd_args, **proc_kwargs)
+                time.sleep(0.1)
+                if proc.poll() is not None:
+                    raise RuntimeError(f"Exited immediately with code {proc.returncode}")
 
                 with _proc_lock:
                     _model_processes[model_id] = proc
                     with _active_processes_lock:
                         _active_processes.add(model_id)
 
+                touch_model_activity(model_id, port, proc.pid)
                 started.append(model_id)
             except Exception as e:
                 failed.append({"model": model_id, "reason": str(e)})
                 with _log_lock:
-                    _log_handles.pop(model_id, None)
+                    if _log_handles.get(model_id) is log_file:
+                        _log_handles.pop(model_id, None)
+                if log_file is not None:
+                    try:
+                        log_file.close()
+                    except OSError:
+                        pass
                 with _proc_lock:
                     _model_processes.pop(model_id, None)
+                    with _active_processes_lock:
+                        _active_processes.discard(model_id)
 
         self.send_json_response({
             "success": True,
@@ -1528,7 +1678,23 @@ class SwitcherAPIHandler(http.server.BaseHTTPRequestHandler):
                 self.send_error_response(400, f"Missing required field: {field}")
                 return
 
-        port = int(data.get("port", 0))
+        try:
+            port = int(data.get("port", 0))
+            ctx_size = int(data.get("ctxSize", DEFAULT_RUNTIME_PARAMS["ctxSize"]))
+            n_parallel = int(data.get("nParallel", DEFAULT_RUNTIME_PARAMS["nParallel"]))
+            n_gpu_layers = int(data.get("nGpuLayers", DEFAULT_RUNTIME_PARAMS["nGpuLayers"]))
+            batch_size = int(data.get("batchSize", DEFAULT_RUNTIME_PARAMS["batchSize"]))
+            threads = int(data.get("threads", DEFAULT_RUNTIME_PARAMS["threads"]))
+            temperature = float(data.get("temperature", DEFAULT_RUNTIME_PARAMS["temperature"]))
+            max_tokens = int(data.get("maxTokens", DEFAULT_RUNTIME_PARAMS["maxTokens"]))
+            top_p = float(data.get("topP", DEFAULT_RUNTIME_PARAMS["topP"]))
+        except (ValueError, TypeError):
+            self.send_error_response(400, "Invalid numeric parameter in model configuration")
+            return
+        if not (1 <= port <= 65535):
+            self.send_error_response(400, "Port must be between 1 and 65535")
+            return
+
         for existing_id, existing_cfg in MODELS.items():
             if existing_cfg.get("port") == port:
                 self.send_error_response(
@@ -1543,24 +1709,16 @@ class SwitcherAPIHandler(http.server.BaseHTTPRequestHandler):
             "desc": data.get("desc", ""),
             "filename": data["filename"],
             "port": port,
-            "ctxSize": int(data.get(
-                "ctxSize", DEFAULT_RUNTIME_PARAMS["ctxSize"])),
-            "nParallel": int(data.get(
-                "nParallel", DEFAULT_RUNTIME_PARAMS["nParallel"])),
-            "nGpuLayers": int(data.get(
-                "nGpuLayers", DEFAULT_RUNTIME_PARAMS["nGpuLayers"])),
-            "batchSize": int(data.get(
-                "batchSize", DEFAULT_RUNTIME_PARAMS["batchSize"])),
-            "threads": int(data.get(
-                "threads", DEFAULT_RUNTIME_PARAMS["threads"])),
-            "temperature": float(data.get(
-                "temperature", DEFAULT_RUNTIME_PARAMS["temperature"])),
-            "maxTokens": int(data.get(
-                "maxTokens", DEFAULT_RUNTIME_PARAMS["maxTokens"])),
-            "topP": float(data.get(
-                "topP", DEFAULT_RUNTIME_PARAMS["topP"])),
+            "ctxSize": ctx_size,
+            "nParallel": n_parallel,
+            "nGpuLayers": n_gpu_layers,
+            "batchSize": batch_size,
+            "threads": threads,
+            "temperature": temperature,
+            "maxTokens": max_tokens,
+            "topP": top_p,
             "devices": data.get("devices", ["CPU0"]),
-            "extraArgs": data.get("extraArgs", []),
+            "extraArgs": data.get("extraArgs", []) if isinstance(data.get("extraArgs", []), list) else [],
             "endpoint": f"http://localhost:{port}/v1",
         }
         if data.get("mmproj"):
@@ -1592,6 +1750,12 @@ class SwitcherAPIHandler(http.server.BaseHTTPRequestHandler):
             _CONFIG["models"][model_id] = new_model
             invalidate_models_cache()
         save_config(_CONFIG)
+
+        try:
+            import telemetry
+            telemetry.schedule_immediate_telemetry()
+        except Exception:
+            pass
 
         self.send_json_response({
             "success": True,
@@ -1626,8 +1790,12 @@ class SwitcherAPIHandler(http.server.BaseHTTPRequestHandler):
 
         if mode == "multi_port":
             if target_port and target_port in running:
-                is_running = True
-                pid_to_stop = running[target_port]["pid"]
+                from process import get_process_cmdline, _process_matches_model
+                cand_pid = running[target_port]["pid"]
+                cand_cmdline = get_process_cmdline(cand_pid)
+                if not cand_cmdline or _process_matches_model(cand_cmdline, target_model, model_id, expected_port=target_port):
+                    is_running = True
+                    pid_to_stop = cand_pid
         else:
             _cleanup_stale_tracked_processes()
             with _proc_lock:
@@ -1643,17 +1811,19 @@ class SwitcherAPIHandler(http.server.BaseHTTPRequestHandler):
                         pid_to_stop = running[target_port]["pid"]
                 else:
                     master_port = _CONFIG.get("masterPort", 9000)
-                    with _proc_lock:
-                        if model_id in _model_processes:
+                    if master_port in running:
+                        from process import get_process_cmdline, _cmdline_matches_model_file
+                        cand_pid = running[master_port]["pid"]
+                        fname = target_model.get("filename", "")
+                        if fname and _cmdline_matches_model_file(get_process_cmdline(cand_pid), fname):
                             is_running = True
-                            pid_to_stop = _model_processes[model_id].pid
-                    if not is_running and master_port in running:
-                        active_info = running[master_port]
-                        with _proc_lock:
-                            for mid, proc in list(_model_processes.items()):
-                                if proc.pid == active_info.get("pid") and mid == model_id:
-                                    is_running = True
-                                    pid_to_stop = proc.pid
+                            pid_to_stop = cand_pid
+                        else:
+                            with _proc_lock:
+                                for mid, proc in list(_model_processes.items()):
+                                    if proc.pid == cand_pid and mid == model_id:
+                                        is_running = True
+                                        pid_to_stop = proc.pid
 
         if is_running:
             if not force:
@@ -1667,17 +1837,28 @@ class SwitcherAPIHandler(http.server.BaseHTTPRequestHandler):
                 from process import clear_model_activity
                 clear_model_activity(model_id)
 
-        # Handle optional weight file deletion
+        # Handle optional weight file deletion safely
         file_deleted = False
         filename = target_model.get("filename")
         if delete_file and filename:
-            data_dir = _CONFIG.get("dataDir", "~/models")
+            data_dir = os.path.realpath(os.path.expanduser(_CONFIG.get("dataDir", "~/models")))
             if os.path.isabs(filename):
-                target_path = filename
+                target_path = os.path.realpath(filename)
+                try:
+                    in_data_dir = os.path.commonpath([data_dir, target_path]) == data_dir
+                except ValueError:
+                    in_data_dir = False
+                if not in_data_dir and not target_path.lower().endswith(self._ALLOWED_MODEL_EXTS):
+                    target_path = None
             else:
-                target_path = os.path.join(os.path.expanduser(data_dir), filename)
+                target_path = os.path.realpath(os.path.join(data_dir, filename))
+                try:
+                    if os.path.commonpath([data_dir, target_path]) != data_dir:
+                        target_path = None
+                except ValueError:
+                    target_path = None
 
-            if os.path.isfile(target_path):
+            if target_path and os.path.isfile(target_path):
                 try:
                     file_size = os.path.getsize(target_path)
                     os.unlink(target_path)
@@ -1690,13 +1871,16 @@ class SwitcherAPIHandler(http.server.BaseHTTPRequestHandler):
             if "models" in _CONFIG:
                 _CONFIG["models"].pop(model_id, None)
             invalidate_models_cache()
-        save_config(_CONFIG)
+            cfg_snapshot = dict(_CONFIG)
+        save_config(cfg_snapshot)
 
-        from process import clear_model_activity
+        from process import clear_model_activity, _active_processes, _active_processes_lock
         clear_model_activity(model_id)
 
         with _proc_lock:
             _model_processes.pop(model_id, None)
+            with _active_processes_lock:
+                _active_processes.discard(model_id)
         with _log_lock:
             handle = _log_handles.pop(model_id, None)
             if handle:
@@ -1704,6 +1888,12 @@ class SwitcherAPIHandler(http.server.BaseHTTPRequestHandler):
                     handle.close()
                 except OSError:
                     pass
+
+        try:
+            import telemetry
+            telemetry.schedule_immediate_telemetry()
+        except Exception:
+            pass
 
         self.send_json_response({
             "success": True,
@@ -1726,13 +1916,12 @@ class SwitcherAPIHandler(http.server.BaseHTTPRequestHandler):
     def handle_api_models_import_post(self, data=None):
         try:
             if data is None:
-                content_length = int(self.headers.get('Content-Length', 0))
-                body = self.rfile.read(content_length).decode('utf-8') if content_length > 0 else ""
-                data = json.loads(body) if body else {}
+                data, ok = self._read_json_body(
+                    path="/api/models/import", allow_empty=False, require_dict=True
+                )
+                if not ok:
+                    return
             self.handle_api_models_import(data)
-        except json.JSONDecodeError:
-            self.send_error_response(
-                400, "Invalid JSON in request body")
         except Exception as e:
             self.send_error_response(500, f"Import error: {str(e)}")
 
@@ -1746,18 +1935,33 @@ class SwitcherAPIHandler(http.server.BaseHTTPRequestHandler):
             return
 
         required = ["name", "filename", "port"]
+        ports_used = {}
+        sanitized_models = {}
         for model_id, model_cfg in models.items():
+            if not model_id or not re.match(r"^[a-zA-Z0-9_]+$", str(model_id)):
+                self.send_error_response(
+                    400,
+                    f"Invalid model id '{model_id}'. Must be alphanumeric/underscore.")
+                return
+            if not isinstance(model_cfg, dict):
+                self.send_error_response(
+                    400,
+                    f"Model '{model_id}': configuration must be an object.")
+                return
             for field in required:
                 if not model_cfg.get(field):
                     self.send_error_response(
                         400,
-                        f"Model '{model_id}': "
-                        f"Missing required field '{field}'")
+                        f"Model '{model_id}': Missing required field '{field}'")
                     return
-
-        ports_used = {}
-        for model_id, model_cfg in models.items():
-            port = model_cfg.get("port")
+            try:
+                port = int(model_cfg.get("port"))
+            except (ValueError, TypeError):
+                self.send_error_response(400, f"Model '{model_id}': 'port' must be an integer")
+                return
+            if not (1 <= port <= 65535):
+                self.send_error_response(400, f"Model '{model_id}': 'port' must be between 1 and 65535")
+                return
             if port in ports_used:
                 self.send_error_response(
                     400,
@@ -1765,17 +1969,22 @@ class SwitcherAPIHandler(http.server.BaseHTTPRequestHandler):
                     f"'{ports_used[port]}' and '{model_id}'")
                 return
             ports_used[port] = model_id
+            cleaned = dict(model_cfg)
+            cleaned["port"] = port
+            cleaned.setdefault("ctxSize", DEFAULT_RUNTIME_PARAMS["ctxSize"])
+            sanitized_models[model_id] = cleaned
 
         from config import _CONFIG, _models_lock, invalidate_models_cache, save_config
         with _models_lock:
-            _CONFIG["models"] = models
+            _CONFIG["models"] = sanitized_models
             invalidate_models_cache()
-        save_config(_CONFIG)
+            cfg_snapshot = dict(_CONFIG)
+        save_config(cfg_snapshot)
 
         self.send_json_response({
             "success": True,
-            "count": len(models),
-            "message": f"Successfully imported {len(models)} model(s)",
+            "count": len(sanitized_models),
+            "message": f"Successfully imported {len(sanitized_models)} model(s)",
         })
 
     # ─── PATCH /api/models ───────────────────────────────────────────────
@@ -1814,21 +2023,51 @@ class SwitcherAPIHandler(http.server.BaseHTTPRequestHandler):
             self.send_error_response(400, "No valid fields to update")
             return
 
+        if "port" in filtered:
+            try:
+                new_port = int(filtered["port"])
+            except (ValueError, TypeError):
+                self.send_error_response(400, "Port must be an integer")
+                return
+            if not (1 <= new_port <= 65535):
+                self.send_error_response(400, "Port must be between 1 and 65535")
+                return
+            for existing_id, existing_cfg in MODELS.items():
+                if existing_id != model_id and existing_cfg.get("port") == new_port:
+                    self.send_error_response(
+                        409,
+                        f"Port {new_port} is already assigned to model '{existing_id}'")
+                    return
+            filtered["port"] = new_port
+            filtered["endpoint"] = f"http://localhost:{new_port}/v1"
+
+        if "binaryPath" in filtered and not str(filtered["binaryPath"] or "").strip():
+            filtered["binaryPath"] = ""
+
         runtime_params = {
             "ctxSize", "nParallel", "nGpuLayers", "batchSize", "threads",
             "extraArgs", "devices", "mmproj", "port", "filename", "binaryPath",
             "kvQuant", "flashAttention", "draftModel", "draftGpuLayers",
+            "dedicated",
         }
         requires_restart = bool(runtime_params & set(filtered.keys()))
 
+        old_cfg = dict(MODELS[model_id])
+        old_port = old_cfg.get("port")
+        old_dedicated = bool(old_cfg.get("dedicated", False))
+
         was_running = self._model_was_running(
-            model_id, MODELS[model_id],
+            model_id, old_cfg,
             "PATCH", requires_restart)
 
         with _models_lock:
+            if "binaryPath" in filtered and filtered["binaryPath"] == "":
+                _CONFIG["models"][model_id].pop("binaryPath", None)
+                filtered.pop("binaryPath")
             _CONFIG["models"][model_id].update(filtered)
             invalidate_models_cache()
-        save_config(_CONFIG)
+            cfg_snapshot = dict(_CONFIG)
+        save_config(cfg_snapshot)
 
         response_data = {
             "success": True,
@@ -1840,8 +2079,14 @@ class SwitcherAPIHandler(http.server.BaseHTTPRequestHandler):
         if was_running and requires_restart:
             self._schedule_restart(
                 model_id, MODELS[model_id],
-                "patch", response_data)
+                "patch", response_data,
+                old_port=old_port, old_dedicated=old_dedicated)
 
+        try:
+            import telemetry
+            telemetry.schedule_immediate_telemetry()
+        except Exception:
+            pass
         self.send_json_response(response_data)
 
     # ─── PUT /api/models/{modelId} ───────────────────────────────────────
@@ -1877,9 +2122,16 @@ class SwitcherAPIHandler(http.server.BaseHTTPRequestHandler):
             self.send_error_response(400, "No valid fields to update")
             return
 
-        # Validate port uniqueness
+        # Validate port uniqueness and coerce to int
         if "port" in updates:
-            new_port = int(updates["port"])
+            try:
+                new_port = int(updates["port"])
+            except (ValueError, TypeError):
+                self.send_error_response(400, "Port must be an integer")
+                return
+            if not (1 <= new_port <= 65535):
+                self.send_error_response(400, "Port must be between 1 and 65535")
+                return
             for existing_id, existing_cfg in MODELS.items():
                 if (existing_id != model_id
                         and existing_cfg.get("port") == new_port):
@@ -1888,22 +2140,36 @@ class SwitcherAPIHandler(http.server.BaseHTTPRequestHandler):
                         f"Port {new_port} is already assigned to model "
                         f"'{existing_id}'")
                     return
+            updates["port"] = new_port
+            updates["endpoint"] = f"http://localhost:{new_port}/v1"
+
+        clear_binary_path = "binaryPath" in updates and not str(updates["binaryPath"] or "").strip()
+        if clear_binary_path:
+            updates.pop("binaryPath", None)
 
         runtime_params = {
             "ctxSize", "nParallel", "nGpuLayers", "batchSize", "threads",
             "extraArgs", "devices", "mmproj", "port", "filename", "binaryPath",
             "kvQuant", "flashAttention", "draftModel", "draftGpuLayers",
+            "dedicated",
         }
-        requires_restart = bool(runtime_params & set(updates.keys()))
+        requires_restart = bool(runtime_params & set(updates.keys())) or clear_binary_path
+
+        old_cfg = dict(MODELS[model_id])
+        old_port = old_cfg.get("port")
+        old_dedicated = bool(old_cfg.get("dedicated", False))
 
         was_running = self._model_was_running(
-            model_id, MODELS[model_id],
+            model_id, old_cfg,
             "PUT", requires_restart)
 
         with _models_lock:
+            if clear_binary_path:
+                _CONFIG["models"][model_id].pop("binaryPath", None)
             _CONFIG["models"][model_id].update(updates)
             invalidate_models_cache()
-        save_config(_CONFIG)
+            cfg_snapshot = dict(_CONFIG)
+        save_config(cfg_snapshot)
 
         response_data = {
             "success": True,
@@ -1915,8 +2181,14 @@ class SwitcherAPIHandler(http.server.BaseHTTPRequestHandler):
         if was_running and requires_restart:
             self._schedule_restart(
                 model_id, MODELS[model_id],
-                "put", response_data)
+                "put", response_data,
+                old_port=old_port, old_dedicated=old_dedicated)
 
+        try:
+            import telemetry
+            telemetry.schedule_immediate_telemetry()
+        except Exception:
+            pass
         self.send_json_response(response_data)
 
     # ─── File listing ────────────────────────────────────────────────────
@@ -2035,6 +2307,9 @@ class SwitcherAPIHandler(http.server.BaseHTTPRequestHandler):
         try:
             if query.get("ctx"):
                 ctx_size = int(query["ctx"][0])
+                if ctx_size < 0:
+                    self.send_error_response(400, "ctx must be non-negative")
+                    return
             if query.get("ngl"):
                 n_gpu_layers = int(query["ngl"][0])
         except (ValueError, TypeError):
@@ -2049,26 +2324,20 @@ class SwitcherAPIHandler(http.server.BaseHTTPRequestHandler):
             self.send_error_response(502, f"VRAM estimate failed: {e}")
             return
 
-        # Attach an auto-tune suggestion when we can read GPU memory.
-        free_mb = 0.0
-        try:
-            tele = get_gpu_telemetry() or {}
-            for vendor in ("nvidia", "amd"):
-                gpu = tele.get(vendor)
-                if not isinstance(gpu, dict):
-                    continue
-                total = float(gpu.get("mem_total", 0) or 0)
-                used = float(gpu.get("mem_used", 0) or 0)
-                if total > 0:
-                    free_mb += max(0.0, total - used)
-        except Exception:
-            free_mb = 0.0
+        # Attach an auto-tune suggestion using vendor-matched free VRAM.
+        from process import get_free_vram_mib
+        free_mb = float(get_free_vram_mib(cfg) or 0.0)
 
         recommendation = None
         if free_mb > 0:
             try:
+                rec_cfg = dict(cfg)
+                if ctx_size is not None:
+                    rec_cfg["ctxSize"] = ctx_size
+                if n_gpu_layers is not None:
+                    rec_cfg["nGpuLayers"] = n_gpu_layers
                 recommendation = vram.calculate_optimal_configuration(
-                    cfg, free_mb, free_mb)
+                    rec_cfg, free_mb, free_mb)
             except Exception as e:
                 print(f"[vram] optimize failed for {model_id}: {e}")
 
@@ -2079,6 +2348,64 @@ class SwitcherAPIHandler(http.server.BaseHTTPRequestHandler):
             "recommendation": recommendation,
         })
 
+    # ─── Benchmarks ──────────────────────────────────────────────────────
+
+    def handle_api_benchmarks(self, query):
+        """GET /api/benchmarks[?model=<id>] - list saved benchmark results and presets."""
+        import benchmark
+        model_id = (query.get("model", [""])[0] or "").strip()
+        presets = benchmark.get_presets_info()
+        if model_id:
+            history = benchmark.get_model_benchmarks(model_id)
+            self.send_json_response({
+                "model": model_id,
+                "latest": history[0] if history else None,
+                "history": history,
+                "presets": presets,
+            })
+        else:
+            self.send_json_response({
+                "benchmarks": benchmark.get_all_benchmarks(),
+                "presets": presets,
+            })
+
+    def handle_api_benchmark(self, data):
+        """POST /api/benchmark - run a standardized speed & VRAM smoke test."""
+        import benchmark
+        from config import MODELS
+
+        model_id = (data.get("model") or "").strip() if isinstance(data.get("model"), str) else ""
+        if not model_id or model_id not in MODELS:
+            self.send_error_response(400, "Invalid or missing 'model' parameter")
+            return
+
+        preset = str(data.get("preset") or "quick").strip()
+        if preset not in benchmark.BENCHMARK_PRESETS:
+            self.send_error_response(
+                400,
+                f"Invalid preset '{preset}'. Must be one of: {', '.join(benchmark.BENCHMARK_PRESETS)}",
+            )
+            return
+
+        max_tokens = None
+        if data.get("max_tokens") is not None:
+            try:
+                max_tokens = int(data["max_tokens"])
+            except (ValueError, TypeError):
+                self.send_error_response(400, "'max_tokens' must be an integer")
+                return
+
+        try:
+            result = benchmark.run_benchmark(model_id, preset=preset, max_tokens=max_tokens)
+            self.send_json_response({"success": True, "result": result})
+        except benchmark.BenchmarkConflictError as e:
+            self.send_error_response(409, str(e))
+        except proxy.ProxyError as e:
+            self.send_error_response(e.status, e.message)
+        except Exception as e:
+            print(f"[benchmark] failed for {model_id}: {e}")
+            self.send_error_response(502, f"Benchmark failed: {e}")
+
     # ─── Restart ─────────────────────────────────────────────────────────
 
     def handle_api_restart(self):
@@ -2087,14 +2414,18 @@ class SwitcherAPIHandler(http.server.BaseHTTPRequestHandler):
             _close_all_log_handles,
         )
 
-        restart_method = "unknown"
-        if HAS_SYSTEMD:
+        # Only treat as systemd-managed when actually launched by systemd
+        running_under_systemd = bool(
+            os.environ.get("INVOCATION_ID") or os.environ.get("NOTIFY_SOCKET")
+        )
+        if HAS_SYSTEMD and running_under_systemd:
             restart_method = "systemd"
         elif IS_DOCKER:
             restart_method = "docker"
         else:
             restart_method = "self"
 
+        server_ref = self.server
         self.send_json_response({
             "success": True,
             "method": restart_method,
@@ -2110,8 +2441,12 @@ class SwitcherAPIHandler(http.server.BaseHTTPRequestHandler):
             _close_all_log_handles()
 
             if restart_method == "self":
+                try:
+                    server_ref.server_close()
+                except Exception:
+                    pass
                 print("[restart] Self-restarting...")
-                script = os.path.abspath(__file__)
+                script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "main.py")
                 restart_cmd = [sys.executable, script]
                 try:
                     if IS_WINDOWS:
@@ -2157,27 +2492,49 @@ class SwitcherAPIHandler(http.server.BaseHTTPRequestHandler):
                         return True
         return False
 
-    def _schedule_restart(self, model_id, new_model_cfg, method_tag, response_data):
+    def _schedule_restart(self, model_id, new_model_cfg, method_tag, response_data,
+                          old_port=None, old_dedicated=False):
         """Schedule a model restart in a background thread after config save."""
-        from config import MODELS, _CONFIG, get_global_mode
+        from config import _CONFIG, get_global_mode
         from process import (
             get_running_servers, kill_process, _cleanup_stale_tracked_processes,
-            is_llama_server, _model_processes, _proc_lock,
+            _model_processes, _proc_lock,
             _active_processes, _active_processes_lock,
-            _log_handles, _log_lock,
+            _log_handles, _log_lock, touch_model_activity,
         )
 
         def do_restart():
             time.sleep(0.5)
+            log_file = None
             try:
                 running = get_running_servers()
                 mode = get_global_mode()
+                master_port = int(_CONFIG.get("masterPort", 9000))
                 new_port = new_model_cfg.get("port")
+                new_dedicated = bool(new_model_cfg.get("dedicated", False))
 
-                # Stop existing process
-                if mode == "multi_port" and new_port and new_port in running:
-                    pid = running[new_port]["pid"]
+                stop_port = (
+                    old_port if (mode == "multi_port" or old_dedicated)
+                    else master_port
+                )
+                target_port = (
+                    new_port if (mode == "multi_port" or new_dedicated)
+                    else master_port
+                )
+
+                # Stop existing process on its previous port
+                if stop_port and stop_port in running:
+                    pid = running[stop_port]["pid"]
                     kill_process(pid)
+                    with _proc_lock:
+                        for mid2, proc in list(_model_processes.items()):
+                            try:
+                                if proc.pid == pid or mid2 == model_id:
+                                    _model_processes.pop(mid2, None)
+                                    with _active_processes_lock:
+                                        _active_processes.discard(mid2)
+                            except Exception:
+                                pass
                     with _log_lock:
                         handle = _log_handles.pop(model_id, None)
                         if handle:
@@ -2185,50 +2542,35 @@ class SwitcherAPIHandler(http.server.BaseHTTPRequestHandler):
                                 handle.close()
                             except OSError:
                                 pass
-                    with _proc_lock:
-                        _model_processes.pop(model_id, None)
-                        with _active_processes_lock:
-                            _active_processes.discard(model_id)
-                elif mode == "single_port":
+                else:
                     _cleanup_stale_tracked_processes()
-                    master_port = _CONFIG.get("masterPort", 9000)
-                    if master_port in running:
-                        pid = running[master_port]["pid"]
-                        kill_process(pid)
-                        with _proc_lock:
-                            for mid2, proc in list(_model_processes.items()):
-                                try:
-                                    if proc.pid == pid:
-                                        _model_processes.pop(mid2, None)
-                                        with _active_processes_lock:
-                                            _active_processes.discard(mid2)
-                                        break
-                                except Exception:
-                                    pass
-                        with _log_lock:
-                            handle = _log_handles.pop(model_id, None)
-                            if handle:
-                                try:
-                                    handle.close()
-                                except OSError:
-                                    pass
 
-                port = new_port if mode == "multi_port" else _CONFIG.get(
-                    "masterPort", 9000)
+                if stop_port:
+                    self._wait_for_port_free(stop_port)
+                if target_port and target_port != stop_port:
+                    self._wait_for_port_free(target_port)
 
-                self._wait_for_port_free(port)
-
-                binary_path = new_model_cfg.get(
-                    "binaryPath") or _CONFIG.get(
-                    "binaryPath",
-                    "/home/safiyu/llama.cpp/build/bin/llama-server")
+                binary_path = (
+                    new_model_cfg.get("binaryPath")
+                    or _CONFIG.get("binaryPath")
+                    or self._default_binary_path()
+                )
                 data_dir = _CONFIG.get("dataDir", "~/models")
-                cmd_args, model_path = self._build_cmd(
-                    new_model_cfg, binary_path, data_dir, port)
+                cmd_args, _ = self._build_cmd(
+                    new_model_cfg, binary_path, data_dir, target_port)
 
+                log_dir = os.path.dirname(new_model_cfg["logPath"])
+                if log_dir:
+                    os.makedirs(log_dir, exist_ok=True)
                 log_file = open(new_model_cfg["logPath"], "w", buffering=1)
                 with _log_lock:
+                    old_handle = _log_handles.get(model_id)
                     _log_handles[model_id] = log_file
+                if old_handle:
+                    try:
+                        old_handle.close()
+                    except OSError:
+                        pass
 
                 from process import get_process_env
                 proc_kwargs = {
@@ -2244,16 +2586,25 @@ class SwitcherAPIHandler(http.server.BaseHTTPRequestHandler):
                     _model_processes[model_id] = proc
                     with _active_processes_lock:
                         _active_processes.add(model_id)
+                touch_model_activity(model_id, target_port, proc.pid)
 
                 print(f"[{method_tag}_restart] "
-                      f"Model {model_id} restarted with new config")
+                      f"Model {model_id} restarted with new config on port {target_port}")
             except Exception as e:
                 print(f"[{method_tag}_restart] "
                       f"Failed to restart model {model_id}: {e}")
                 with _log_lock:
-                    _log_handles.pop(model_id, None)
+                    if _log_handles.get(model_id) is log_file:
+                        _log_handles.pop(model_id, None)
+                if log_file is not None:
+                    try:
+                        log_file.close()
+                    except OSError:
+                        pass
                 with _proc_lock:
                     _model_processes.pop(model_id, None)
+                    with _active_processes_lock:
+                        _active_processes.discard(model_id)
 
         threading.Thread(target=do_restart, daemon=True).start()
         response_data["restarted"] = True

@@ -2,7 +2,7 @@
 # LlamaShift - Linux/macOS Installer Launcher
 # Auto-checks prerequisites and runs the Python installer with sudo
 
-set -e
+set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
@@ -61,31 +61,30 @@ echo -e "${GREEN}[OK] Python version >= 3.10 satisfied${NC}"
 echo ""
 
 # Check pip
-if ! command -v pip3 &>/dev/null && ! python3 -m pip --version &>/dev/null; then
-    echo -e "${YELLOW}[!] pip not found. Installing...${NC}"
-    if command -v pip3 &>/dev/null; then
-        PIP_CMD="pip3"
-    else
-        PIP_CMD="python3 -m pip"
-    fi
+if command -v pip3 &>/dev/null; then
+    PIP_CMD="pip3"
+elif python3 -m pip --version &>/dev/null; then
+    PIP_CMD="python3 -m pip"
 else
-    if command -v pip3 &>/dev/null; then
-        PIP_CMD="pip3"
+    echo -e "${RED}[!] pip not found.${NC}"
+    if [[ "$PLATFORM" == "Linux" ]]; then
+        echo "    Install with: sudo apt install python3-pip  # Debian/Ubuntu"
+        echo "                 sudo dnf install python3-pip   # Fedora/RHEL"
+        echo "                 sudo pacman -S python-pip      # Arch"
     else
-        PIP_CMD="python3 -m pip"
+        echo "    Install with: python3 -m ensurepip --upgrade"
     fi
-fi
-
-# Install dependencies
-echo -e "${CYAN}[i] Installing Python dependencies...${NC}"
-$PIP_CMD install "flask>=3.0.0" "requests>=2.28.0" "psutil>=5.9.0" 2>&1 | tail -1
-if [[ $? -ne 0 ]]; then
-    echo -e "${RED}[!] Failed to install dependencies.${NC}"
-    echo "    Try: $PIP_CMD install flask requests psutil"
     exit 1
 fi
 
-echo -e "${GREEN}[OK] Dependencies installed${NC}"
+# Install dependencies
+echo -e "${CYAN}[i] Installing Python dependencies from requirements.txt...${NC}"
+if ! $PIP_CMD install -r "${SCRIPT_DIR}/requirements.txt"; then
+    echo -e "${YELLOW}[!] Direct pip install failed (possibly PEP 668 externally-managed environment).${NC}"
+    echo -e "${CYAN}[i] Continuing to Python installer, which can create a virtual environment...${NC}"
+else
+    echo -e "${GREEN}[OK] Dependencies installed${NC}"
+fi
 echo ""
 
 # Check for sudo (Linux only)
@@ -108,13 +107,12 @@ fi
 echo -e "${CYAN}[i] Starting LlamaShift installer...${NC}"
 echo ""
 
+EXIT_CODE=0
 if [[ "$PLATFORM" == "Linux" ]]; then
-    sudo python3 "${SCRIPT_DIR}/install_linux_mac.py"
+    sudo python3 "${SCRIPT_DIR}/install_linux_mac.py" || EXIT_CODE=$?
 else
-    python3 "${SCRIPT_DIR}/install_linux_mac.py"
+    python3 "${SCRIPT_DIR}/install_linux_mac.py" || EXIT_CODE=$?
 fi
-
-EXIT_CODE=$?
 
 echo ""
 if [[ $EXIT_CODE -eq 0 ]]; then

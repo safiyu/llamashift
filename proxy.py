@@ -20,30 +20,36 @@ Cold-start behaviour:
     socket to the client (no full-response buffering).
 """
 
-import base64
 import hashlib
+import hmac
 import http.client
 import json
+import shutil
 import threading
 import time
 import urllib.parse
 
-# ─── Per-model spawn serialization ────────────────────────────────────────
-_spawn_locks = {}          # model_id -> threading.Lock
-_spawn_locks_guard = threading.Lock()
-_spawn_events = {}         # model_id -> threading.Event (set when spawn done)
-_spawn_errors = {}         # model_id -> last spawn error message
-_spawn_inflight = {}       # model_id -> True while a spawn is in flight
+# ─── Per-port spawn serialization ─────────────────────────────────────────
+_port_locks = {}             # port -> threading.Lock (shared by proxy.py and api.py)
+_port_locks_guard = threading.Lock()
+_port_events = {}            # port -> threading.Event (set when spawn done)
+_port_spawn_inflight = {}    # port -> True while a spawn is in flight
+_spawn_errors = {}           # model_id -> last spawn error message
 
 
-def _get_spawn_lock(model_id):
-    with _spawn_locks_guard:
-        lk = _spawn_locks.get(model_id)
+def get_port_lock(port):
+    key = int(port)
+    with _port_locks_guard:
+        lk = _port_locks.get(key)
         if lk is None:
             lk = threading.Lock()
-            _spawn_locks[model_id] = lk
-            _spawn_events[model_id] = threading.Event()
+            _port_locks[key] = lk
+            _port_events[key] = threading.Event()
         return lk
+
+
+def _get_spawn_lock(port):
+    return get_port_lock(port)
 
 
 def _spawn_error(model_id):
@@ -85,10 +91,7 @@ def _auth_ok(handler):
     elif header:
         token = header.strip()
     # Constant-time compare
-    a = hashlib.sha256(token.encode()).digest()
-    b = hashlib.sha256(api_key.encode()).digest()
-    ok = hashlib.sha256(a + b).digest()
-    return ok == hashlib.sha256(b + a).digest()
+    return hmac.compare_digest(token.encode("utf-8"), str(api_key).encode("utf-8"))
 
 
 def _auth_error_response(handler):
@@ -129,8 +132,8 @@ def resolve_target_model(model_name):
     """
     from config import get_models
     models = get_models()
-    if not model_name:
-        raise ProxyError(400, "Missing 'model' field in request body")
+    if not isinstance(model_name, str) or not model_name.strip():
+        raise ProxyError(400, "Missing or invalid 'model' field in request body")
 
     name = model_name.strip()
     name_l = name.lower()
@@ -182,63 +185,77 @@ def _is_model_running(model_id, model_cfg):
             return False
         cmdline = get_process_cmdline(current_pid)
         fname = model_cfg.get("filename", "")
-        return bool(fname) and fname in cmdline
+        from process import _cmdline_matches_model_file
+        return bool(fname) and _cmdline_matches_model_file(cmdline, fname)
     port = int(model_cfg.get("port") or master_port)
     if port not in running:
         return False
     pid = running[port]["pid"]
     cmdline = get_process_cmdline(pid)
-    return _process_matches_model(cmdline, model_cfg, model_id)
+    return _process_matches_model(cmdline, model_cfg, model_id, expected_port=port)
 
 
-def _wait_healthy(port, timeout):
-    """Poll http://127.0.0.1:port/health until 200 or timeout. Exponential backoff."""
+def _check_health_once(port):
+    conn = None
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", int(port), timeout=1.5)
+        conn.request("GET", "/health")
+        resp = conn.getresponse()
+        resp.read()
+        return resp.status == 200
+    except Exception:
+        return False
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def _wait_healthy(port, timeout, proc=None):
+    """Poll http://127.0.0.1:port/health until 200, process exit, or timeout."""
     delay = 0.25
-    start = time.time()
-    while time.time() - start < timeout:
-        try:
-            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
-            conn.request("GET", "/health")
-            resp = conn.getresponse()
-            resp.read()
-            conn.close()
-            if resp.status == 200:
-                return True
-        except Exception:
-            pass
+    start = time.monotonic()
+    while time.monotonic() - start < timeout:
+        if proc is not None and proc.poll() is not None:
+            return False
+        if _check_health_once(port):
+            return True
         time.sleep(delay)
         delay = min(delay * 1.5, 2.0)
     return False
 
 
 def ensure_model_running(model_id, model_cfg, timeout=None):
-    """Make sure the model is up; returns the port it is serving on.
+    """Make sure the model is up and healthy; returns the port it is serving on.
 
-    Raises ProxyError(503/400) on failure. Concurrent calls for the same
-    model serialize on a per-model lock; waiters then re-check health.
+    Concurrent calls targeting the same port serialize on a per-port lock.
     """
     from config import _CONFIG
-    from process import _model_last_activity, touch_model_activity
+    from process import touch_model_activity
 
     if timeout is None:
         timeout = int(_CONFIG.get("coldStartTimeoutSeconds", 120))
 
-    port = _get_port_for_model(model_id, model_cfg)
+    port = int(_get_port_for_model(model_id, model_cfg))
 
-    if _is_model_running(model_id, model_cfg):
+    if not _port_spawn_inflight.get(port) and _is_model_running(model_id, model_cfg) and _check_health_once(port):
         touch_model_activity(model_id, port)
         return port
 
-    lock = _get_spawn_lock(model_id)
+    lock = get_port_lock(port)
     with lock:
         # Re-check inside the lock (another request may have finished the spawn).
         if _is_model_running(model_id, model_cfg):
-            touch_model_activity(model_id, port)
-            return port
+            if _check_health_once(port) or _wait_healthy(port, timeout):
+                touch_model_activity(model_id, port)
+                return port
+            raise ProxyError(503, f"Model '{model_id}' is running on port {port} but did not become healthy")
 
-        _spawn_inflight[model_id] = True
+        _port_spawn_inflight[port] = True
         _clear_spawn_error(model_id)
-        ev = _spawn_events[model_id]
+        ev = _port_events[port]
         ev.clear()
 
         def _do_spawn():
@@ -251,19 +268,19 @@ def ensure_model_running(model_id, model_cfg, timeout=None):
                 begin_swap, end_swap, drain_and_kill,
             )
             import os
-            import socket
             import subprocess
 
-            swap_marks = []
+            swap_marks = {}
+            log_file = None
+            proc = None
             try:
                 mode = get_global_mode()
-                master_port = C.get("masterPort", 9000)
+                master_port = int(C.get("masterPort", 9000))
                 target_port = int(model_cfg.get("port") or master_port) if model_cfg.get("dedicated") else (
                     master_port if mode == "single_port" else int(model_cfg.get("port") or master_port))
 
                 _cleanup_stale_tracked_processes()
 
-                # Tear down anything occupying the target port, after in-flight requests drain.
                 from process import get_running_servers, kill_process, wait_for_port_free
                 running = get_running_servers()
 
@@ -275,11 +292,11 @@ def ensure_model_running(model_id, model_cfg, timeout=None):
                 except Exception:
                     pass
 
-                begin_swap(target_port, model_id)
-                swap_marks.append(target_port)
+                swap_marks[target_port] = begin_swap(target_port, model_id)
                 if target_port in running:
                     drain_and_kill(target_port, running[target_port]["pid"], model_id)
-                # single-port: also free the shared master port if different
+                    swap_marks[target_port] = begin_swap(target_port, model_id)
+                # single-port: tear down ALL other non-dedicated servers
                 if mode == "single_port" and target_port == master_port:
                     for p, info in list(running.items()):
                         if p != target_port:
@@ -287,16 +304,14 @@ def ensure_model_running(model_id, model_cfg, timeout=None):
                                 m.get("dedicated") and m.get("port") == p
                                 for m in get_models_snapshot().values())
                             if not is_other_dedicated:
-                                swap_marks.append(p)
+                                swap_marks[p] = begin_swap(p, model_id)
                                 drain_and_kill(p, info["pid"], model_id)
-                                break
                 wait_for_port_free(target_port)
 
-                binary_path = model_cfg.get("binaryPath") or C.get(
-                    "binaryPath", "/home/safiyu/llama.cpp/build/bin/llama-server")
+                default_bin = shutil.which("llama-server") or "llama-server"
+                binary_path = model_cfg.get("binaryPath") or C.get("binaryPath") or default_bin
                 data_dir = C.get("dataDir", "~/models")
 
-                # Build command via the shared static helper (includes draft/KV flags)
                 cmd_args, model_path = SwitcherAPIHandler._build_cmd(
                     model_cfg, binary_path, data_dir, target_port)
 
@@ -310,7 +325,13 @@ def ensure_model_running(model_id, model_cfg, timeout=None):
                     os.makedirs(log_dir, exist_ok=True)
                 log_file = open(model_cfg["logPath"], "w", buffering=1)
                 with _log_lock:
+                    old_handle = _log_handles.get(model_id)
                     _log_handles[model_id] = log_file
+                if old_handle:
+                    try:
+                        old_handle.close()
+                    except OSError:
+                        pass
 
                 proc_kwargs = {
                     "stdout": log_file,
@@ -332,8 +353,7 @@ def ensure_model_running(model_id, model_cfg, timeout=None):
                     with _active_processes_lock:
                         _active_processes.add(model_id)
 
-                # Health poll (blocking; runs in this worker thread).
-                if not _wait_healthy(target_port, timeout):
+                if not _wait_healthy(target_port, timeout, proc=proc):
                     kill_process(proc.pid)
                     with _proc_lock:
                         _model_processes.pop(model_id, None)
@@ -343,28 +363,45 @@ def ensure_model_running(model_id, model_cfg, timeout=None):
                         503, f"Model did not become healthy within {timeout}s. "
                              "It may be OOM or still loading weights.")
 
-                touch_model_activity(model_id, target_port)
+                touch_model_activity(model_id, target_port, proc.pid)
                 print(f"[proxy] Model {model_id} is healthy on port {target_port} (PID {proc.pid})")
             except ProxyError as e:
                 _spawn_errors[model_id] = e.message
+                if proc is None and log_file is not None:
+                    with _log_lock:
+                        if _log_handles.get(model_id) is log_file:
+                            _log_handles.pop(model_id, None)
+                    try:
+                        log_file.close()
+                    except OSError:
+                        pass
                 raise
             except Exception as e:
                 _spawn_errors[model_id] = str(e)
+                if proc is None and log_file is not None:
+                    with _log_lock:
+                        if _log_handles.get(model_id) is log_file:
+                            _log_handles.pop(model_id, None)
+                    try:
+                        log_file.close()
+                    except OSError:
+                        pass
                 raise
             finally:
-                for p in swap_marks:
-                    end_swap(p)
+                for p, tok in swap_marks.items():
+                    end_swap(p, tok)
+                _port_spawn_inflight[port] = False
                 ev.set()
-                _spawn_inflight[model_id] = False
 
         worker = threading.Thread(target=_do_spawn, daemon=True,
                                   name=f"cold-start-{model_id}")
         worker.start()
         from config import get_drain_timeout
-        if not ev.wait(timeout + get_drain_timeout() + 5):
+        if not ev.wait(timeout + get_drain_timeout() + 20):
             _spawn_errors[model_id] = "Cold start timed out"
 
-    err = _spawn_error(model_id)
+        err = _spawn_error(model_id)
+
     if err:
         status = 400 if "not found" in err.lower() else 503
         raise ProxyError(status, f"Cold start failed: {err}")
@@ -470,6 +507,8 @@ def handle_models_list(handler):
 
 def _normalize_upstream_path(path):
     """Map gateway /v1/* paths to the upstream llama-server path."""
+    if path == "/v1/untokenize":
+        return "/detokenize"
     p = path
     if p.startswith("/v1/"):
         return "/" + p[len("/v1/"):]
@@ -482,6 +521,10 @@ def handle_completion_proxy(handler, path, body):
         payload = json.loads(body.decode("utf-8")) if body else {}
     except (json.JSONDecodeError, UnicodeDecodeError):
         _openai_error(handler, 400, "Invalid JSON body")
+        return
+
+    if not isinstance(payload, dict):
+        _openai_error(handler, 400, "Request body must be a JSON object")
         return
 
     model_name = payload.get("model")
@@ -527,11 +570,18 @@ def _forward(handler, path, body, port, model_id):
     if _CONFIG.get("upstreamApiKey"):
         headers["Authorization"] = f"Bearer {_CONFIG['upstreamApiKey']}"
 
+    conn = None
     try:
-        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=None)
+        timeout = float(_CONFIG.get("upstreamTimeoutSeconds", 600) or 600)
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
         conn.request("POST", upstream_path, body=body, headers=headers)
         resp = conn.getresponse()
     except (http.client.HTTPException, OSError, ConnectionError) as e:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
         _openai_error(handler, 502, f"Upstream request failed: {e}",
                       etype="server_error")
         return
@@ -565,7 +615,7 @@ def _pipe_response(handler, upstream_resp, conn):
                 break
             handler.wfile.write(chunk)
             handler.wfile.flush()
-    except (BrokenPipeError, ConnectionResetError, OSError):
+    except (BrokenPipeError, ConnectionResetError, OSError, http.client.HTTPException):
         pass
     finally:
         try:

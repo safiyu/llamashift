@@ -239,27 +239,27 @@
     flex-shrink: 0;
 }
 
-.toast-toast-success {
+.toast-success {
     border-color: rgba(0, 255, 136, 0.3);
 }
 
-.toast-toast-success i {
+.toast-success i {
     color: var(--status-online);
 }
 
-.toast-toast-error {
+.toast-error {
     border-color: rgba(255, 77, 77, 0.3);
 }
 
-.toast-toast-error i {
+.toast-error i {
     color: var(--text-critical);
 }
 
-.toast-toast-info {
+.toast-info {
     border-color: rgba(59, 130, 246, 0.3);
 }
 
-.toast-toast-info i {
+.toast-info i {
     color: var(--status-loading);
 }
 

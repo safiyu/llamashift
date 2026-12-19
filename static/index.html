@@ -30,11 +30,15 @@
                 <span class="nexus-subtitle">Shift Models Seamlessly</span>
         </div>
         
-        <!-- System Time -->
+        <!-- System Time & Telemetry Stream Status -->
         <div class="system-status-bar">
             <div class="metric-pill" id="uptime-pill" title="Local system time">
                 <i class="fa-solid fa-clock"></i>
                 <span id="system-time">00:00:00</span>
+            </div>
+            <div class="metric-pill ws-status-pill ws-connecting" id="ws-status-pill" title="Telemetry stream connection status">
+                <span class="ws-dot"></span>
+                <span id="ws-status-label">CONNECTING</span>
             </div>
         </div>
 
@@ -77,7 +81,7 @@
     </header>
 
     <!-- Toast Notification Container -->
-    <div id="toast-container"></div>
+    <div id="toast-container" class="toast-container"></div>
 
     <main class="nexus-container">
         <!-- System Telemetry Gauges - Square Tiles Layout -->
@@ -99,7 +103,7 @@
                             <div class="gauge-center">
                                 <span class="gauge-value" id="cpu-value">0.0</span>
                                 <span class="gauge-unit">%</span>
-                                <span class="gauge-subtitle" id="cpu-model">Host Processor</span>
+                                <span class="gauge-subtitle" id="cpu-model-subtitle">Host Processor</span>
                             </div>
                         </div>
                         <div class="tile-details">
@@ -672,7 +676,113 @@
         </div>
     </div>
 
-    <script src="index.js?v=9"></script>
+    <!-- Model Benchmark Modal -->
+    <div id="benchmark-overlay" class="modal-overlay">
+        <div class="config-modal benchmark-modal">
+            <div class="config-modal-header">
+                <div class="config-modal-title">
+                    <i class="fa-solid fa-gauge-high" style="color: var(--amd-neon);"></i>
+                    BENCHMARK: <span id="benchmark-model-title" class="glow-text">--</span>
+                </div>
+                <button id="btn-close-benchmark" class="btn-close-modal" aria-label="Close benchmark modal">
+                    <i class="fa-solid fa-xmark"></i>
+                </button>
+            </div>
+            <div class="config-modal-body">
+                <div class="benchmark-controls">
+                    <select id="benchmark-preset" class="benchmark-select" aria-label="Benchmark preset">
+                        <option value="quick">Quick Smoke (128 tok)</option>
+                        <option value="standard">Standard (256 tok)</option>
+                        <option value="long_prefill">Long Prefill (2k prompt)</option>
+                    </select>
+                    <button id="btn-run-benchmark" class="btn btn-success btn-glow">
+                        <i class="fa-solid fa-play"></i> Run Benchmark
+                    </button>
+                </div>
+
+                <div id="benchmark-status" class="benchmark-status" style="display: none;">
+                    <i class="fa-solid fa-spinner fa-spin"></i>
+                    <span id="benchmark-status-text">Running benchmark...</span>
+                </div>
+
+                <div class="benchmark-metrics-grid">
+                    <div class="bench-metric-card">
+                        <span class="bench-metric-label">DECODE SPEED</span>
+                        <span class="bench-metric-value" id="bench-decode-tps">--</span>
+                        <span class="bench-metric-unit">tok/s</span>
+                    </div>
+                    <div class="bench-metric-card">
+                        <span class="bench-metric-label">PREFILL SPEED</span>
+                        <span class="bench-metric-value" id="bench-prefill-tps">--</span>
+                        <span class="bench-metric-unit">tok/s</span>
+                    </div>
+                    <div class="bench-metric-card">
+                        <span class="bench-metric-label">TTFT</span>
+                        <span class="bench-metric-value" id="bench-ttft">--</span>
+                        <span class="bench-metric-unit">ms</span>
+                    </div>
+                    <div class="bench-metric-card">
+                        <span class="bench-metric-label">PEAK GPU</span>
+                        <span class="bench-metric-value" id="bench-peak-gpu">--</span>
+                        <span class="bench-metric-unit" id="bench-peak-gpu-sub">VRAM / Temp / W</span>
+                    </div>
+                </div>
+
+                <div class="benchmark-history-wrap">
+                    <div class="benchmark-history-title">RECENT RUNS</div>
+                    <table class="benchmark-history-table">
+                        <thead>
+                            <tr>
+                                <th>When</th>
+                                <th>Preset</th>
+                                <th>Decode</th>
+                                <th>Prefill</th>
+                                <th>TTFT</th>
+                                <th>Peak VRAM</th>
+                            </tr>
+                        </thead>
+                        <tbody id="benchmark-history-body">
+                            <tr><td colspan="6" class="bench-empty">No benchmark runs yet.</td></tr>
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+            <div class="config-modal-footer">
+                <button id="btn-close-benchmark-footer" class="btn btn-secondary">
+                    <i class="fa-solid fa-xmark"></i> Close
+                </button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Management API Key Modal -->
+    <div id="api-key-overlay" class="modal-overlay">
+        <div class="config-modal" style="max-width: 440px;">
+            <div class="config-modal-header">
+                <div class="config-modal-title">
+                    <i class="fa-solid fa-key" style="color: var(--neon-glow);"></i>
+                    MANAGEMENT API KEY REQUIRED
+                </div>
+            </div>
+            <div class="config-modal-body">
+                <p style="font-size: 0.9rem; color: var(--text-secondary); line-height: 1.5; margin-bottom: 14px;">
+                    This LlamaShift server requires a management API key to access dashboard controls.
+                </p>
+                <div class="form-group">
+                    <label for="api-key-input">API Key</label>
+                    <input type="password" id="api-key-input" placeholder="Enter managementApiKey" autocomplete="off">
+                </div>
+            </div>
+            <div class="config-modal-footer">
+                <button id="btn-cancel-api-key" class="btn btn-secondary">
+                    <i class="fa-solid fa-xmark"></i> Cancel
+                </button>
+                <button id="btn-save-api-key" class="btn btn-success btn-glow">
+                    <i class="fa-solid fa-check"></i> Save &amp; Connect
+                </button>
+            </div>
+        </div>
+    </div>
 
     <!-- Playground Toggle Button -->
     <button id="btn-playground-toggle" class="footer-playground-btn">
@@ -696,5 +806,7 @@
             padding-bottom: 60px;
         }
     </style>
+
+    <script src="index.js?v=12"></script>
 </body>
 </html>

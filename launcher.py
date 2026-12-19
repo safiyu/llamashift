@@ -12,7 +12,7 @@ PKG_DIR = os.path.dirname(os.path.abspath(__file__))
 
 
 def data_dir() -> str:
-    return os.path.abspath(os.path.expanduser(os.environ.get("LLAMASHIFT_HOME", "~/.llamashift")))
+    return os.path.abspath(os.path.expanduser(os.environ.get("LLAMASHIFT_HOME") or "~/.llamashift"))
 
 
 def prepare_data_dir(home: str | None = None) -> str:

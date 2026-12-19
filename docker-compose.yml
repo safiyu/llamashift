@@ -16,7 +16,7 @@ services:
     pid: host                 # Share host PID namespace → can see/kill host llama-server processes
     network_mode: host         # Use host network → no port mapping needed, same localhost
     volumes:
-      # Config persistence
+      # Config persistence (run `cp config.json.template config.json` first so Docker mounts a file, not a directory)
       - ./config.json:/app/config.json
       # Models directory (adjust path to your models)
       - ~/models:/root/models
@@ -26,7 +26,8 @@ services:
       - /dev:/dev
       - /run:/run
       - /tmp:/tmp:rw
-      - /var/run/docker.sock:/var/run/docker.sock   # Optional: if you need Docker-in-Docker
+      # Optional: uncomment only if you need Docker-in-Docker (grants full host root equivalent)
+      # - /var/run/docker.sock:/var/run/docker.sock
       - /proc:/proc:rw
       - /sys:/sys:ro
       # Allow X11 forwarding (for GPU rendering/debugging)
@@ -43,15 +44,17 @@ services:
       timeout: 5s
       retries: 3
       start_period: 10s
-    # Device mappings for GPU
-    devices:
-      - /dev/kfd:/dev/kfd          # AMD ROCm
-      - /dev/dri:/dev/dri          # AMD/NVIDIA direct render
-      - /dev/dxg:/dev/dxg          # AMD GPU display
+    # Optional device mappings (uncomment only what exists on your host;
+    # /dev/dxg is WSL2-only and will fail on native Linux. With privileged: true
+    # and /dev:/dev mounted above, host GPU devices are already visible.)
+    # devices:
+    #   - /dev/kfd:/dev/kfd          # AMD ROCm
+    #   - /dev/dri:/dev/dri          # AMD/NVIDIA direct render
+    #   - /dev/dxg:/dev/dxg          # WSL2 DirectX GPU only
     # Device cgroup rules (needed for GPU access)
     device_cgroup_rules:
-      - "c 189:* rmw"   # char device 189 (drm)
-      - "c 226:* rmw"   # char device 226 (drm)
+      - "c 226:* rmw"   # char device 226 (DRM / render nodes)
+      - "c 195:* rmw"   # char device 195 (NVIDIA GPUs)
     # Ulimits for shared memory (important for multiprocessing)
     shm_size: "8g"
     stdin_open: true
