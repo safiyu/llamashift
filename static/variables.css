@@ -30,6 +30,9 @@
     /* AMD Radeon Cyan */
     --amd-neon: #00f3ff;
     --amd-glow: rgba(0, 243, 255, 0.25);
+    --neon-cyan: var(--amd-neon);
+    --neon-glow: var(--amd-neon);
+    --amd-bg-dim: var(--amd-glow);
 
     /* NVIDIA Green */
     --nvidia-neon: #76b900;

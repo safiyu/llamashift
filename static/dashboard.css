@@ -671,6 +671,8 @@
     display: flex;
     justify-content: space-between;
     align-items: center;
+    flex-wrap: wrap;
+    gap: 0.75rem;
     margin-bottom: 1rem;
 }
 
@@ -892,9 +894,8 @@
 }
 
 .btn-secondary {
-    background: rgba(255, 255, 255, 0.03);
-    color: var(--text-secondary);
     background: var(--surface-base);
+    color: var(--text-secondary);
 }
 
 .btn-secondary:hover {

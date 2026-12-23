@@ -17,6 +17,7 @@ let appState = {
     gpus: { nvidia: null, amd: null },
     activeLogModel: null,
     logPollIntervalId: null,
+    consoleFirstLoad: true,
     chatModelId: null,
     chatHistory: [],
     chatAbortController: null,
@@ -258,6 +259,7 @@ function initUI() {
 
     // Console controls
     document.getElementById('btn-close-console').addEventListener('click', closeConsole);
+    initConsoleResize();
 
     // New model overlay buttons
     const btnCreateModel = document.getElementById('btn-create-model');
@@ -1751,7 +1753,7 @@ function createModelCardDOM(model) {
                         <i class="fa-solid fa-fingerprint"></i> <span class="id-text">${safeId}</span> <i class="fa-regular fa-copy copy-icon"></i>
                     </span>
                     <span class="model-endpoint-badge" title="Click to copy endpoint URL">
-                        <i class="fa-solid fa-link"></i> ${escapeHtml(model.endpoint)}
+                        <i class="fa-solid fa-link"></i> <span class="endpoint-text">${escapeHtml(model.endpoint)}</span>
                     </span>
                 </div>
             </div>
@@ -1795,9 +1797,9 @@ function createModelCardDOM(model) {
                 <span class="stat-label">Memory</span>
                 <span class="stat-value" id="mem-${safeId}">--</span>
             </div>
-            <div class="stat-box stat-box-ctx">
-                <span class="stat-label">Context</span>
-                <span class="stat-value" id="ctx-${safeId}" title="Current context tokens / total context window">--</span>
+            <div class="stat-box stat-box-uptime">
+                <span class="stat-label">Uptime</span>
+                <span class="stat-value" id="uptime-${safeId}">00:00</span>
             </div>
         </div>
 
@@ -1811,30 +1813,29 @@ function createModelCardDOM(model) {
             </div>
         </div>
 
-        <div class="gpu-details-row" id="uptime-row-${safeId}" style="display: none;">
-            <span>PROCESS UPTIME</span>
-            <span id="uptime-${safeId}" class="telemetry-highlight">00:00</span>
-        </div>
-
         <div class="model-card-actions">
-            <button class="btn btn-secondary btn-config" title="Edit model configuration">
-                <i class="fa-solid fa-gear"></i> CONFIG
-            </button>
-            <button class="btn btn-secondary btn-logs" title="View runtime logs">
-                <i class="fa-solid fa-terminal"></i> LOGS
-            </button>
-            <button class="btn btn-secondary btn-bench" title="Run speed & VRAM benchmark">
-                <i class="fa-solid fa-gauge-high"></i>
-            </button>
-            <button class="btn btn-secondary btn-chat" id="btn-chat-${safeId}" title="Test model in Chat Playground" style="display: none;">
-                <i class="fa-solid fa-comments"></i> CHAT
-            </button>
-            <button class="btn btn-secondary btn-delete" title="Remove model">
-                <i class="fa-solid fa-trash-can"></i>
-            </button>
-            <button class="btn btn-start" id="btn-toggle-${safeId}">
-                <i class="fa-solid fa-play"></i> START SERVER
-            </button>
+            <div class="model-card-tools">
+                <button class="btn btn-secondary btn-config" title="Edit model configuration">
+                    <i class="fa-solid fa-gear"></i> CONFIG
+                </button>
+                <button class="btn btn-secondary btn-logs" title="View runtime logs">
+                    <i class="fa-solid fa-terminal"></i> LOGS
+                </button>
+                <button class="btn btn-secondary btn-bench" title="Run speed & VRAM benchmark">
+                    <i class="fa-solid fa-gauge-high"></i> BENCH
+                </button>
+                <button class="btn btn-secondary btn-delete" title="Remove model" aria-label="Remove model">
+                    <i class="fa-solid fa-trash-can"></i>
+                </button>
+            </div>
+            <div class="model-card-primary-actions">
+                <button class="btn btn-secondary btn-chat" id="btn-chat-${safeId}" title="Test model in Chat Playground" style="display: none;">
+                    <i class="fa-solid fa-comments"></i> CHAT
+                </button>
+                <button class="btn btn-start" id="btn-toggle-${safeId}">
+                    <i class="fa-solid fa-play"></i> START SERVER
+                </button>
+            </div>
         </div>
     `;
 
@@ -1926,7 +1927,7 @@ function updateModelCardDOM(model) {
         statusPill.innerHTML = '<i class="fa-solid fa-circle-play"></i> RUNNING';
 
         statsBox.style.display = 'grid';
-        uptimeRow.style.display = 'flex';
+        if (uptimeRow) uptimeRow.style.display = 'flex';
         if (cmdWrap) cmdWrap.style.display = 'none';
 
         pidVal.textContent = model.pid;
@@ -1981,7 +1982,7 @@ function updateModelCardDOM(model) {
         statusPill.innerHTML = '<i class="fa-solid fa-circle"></i> STOPPED';
 
         statsBox.style.display = 'none';
-        uptimeRow.style.display = 'none';
+        if (uptimeRow) uptimeRow.style.display = 'none';
         if (ctxWrap) ctxWrap.style.display = 'none';
 
         if (cmdWrap) {
@@ -2246,6 +2247,165 @@ async function executeModelToggle(modelId) {
     }
 }
 
+const CONSOLE_MIN_HEIGHT = 160;
+const CONSOLE_MAX_RATIO = 0.92;
+const CONSOLE_STORAGE_KEY = 'llamashift_console_height';
+
+function initConsoleResize() {
+    const drawer = document.getElementById('logs-drawer');
+    const handle = document.getElementById('console-resize-handle');
+    const maxBtn = document.getElementById('btn-maximize-console');
+    if (!drawer || !handle) return;
+
+    let isMaximized = false;
+    let savedRestoreHeight = null;
+
+    const getMaxHeight = () => Math.max(CONSOLE_MIN_HEIGHT, Math.floor(window.innerHeight * CONSOLE_MAX_RATIO));
+    const getMaximizedHeight = () => Math.min(getMaxHeight(), Math.floor(window.innerHeight * 0.88));
+    const getDefaultHeight = () => Math.max(CONSOLE_MIN_HEIGHT, Math.min(getMaxHeight(), Math.floor(window.innerHeight * 0.42)));
+    const clampHeight = (h) => Math.max(CONSOLE_MIN_HEIGHT, Math.min(getMaxHeight(), Math.round(h)));
+
+    const updateMaxBtn = () => {
+        if (!maxBtn) return;
+        const icon = maxBtn.querySelector('i');
+        if (isMaximized) {
+            if (icon) icon.className = 'fa-solid fa-down-left-and-up-right-to-center';
+            maxBtn.title = 'Restore logs panel height';
+            maxBtn.setAttribute('aria-label', 'Restore logs panel height');
+        } else {
+            if (icon) icon.className = 'fa-solid fa-up-right-and-down-left-from-center';
+            maxBtn.title = 'Expand logs panel';
+            maxBtn.setAttribute('aria-label', 'Expand logs panel');
+        }
+    };
+
+    const persistHeight = (h) => {
+        try {
+            localStorage.setItem(CONSOLE_STORAGE_KEY, String(h));
+        } catch (e) { /* private mode */ }
+    };
+
+    const readPersistedHeight = () => {
+        try {
+            const raw = localStorage.getItem(CONSOLE_STORAGE_KEY);
+            const parsed = raw ? parseInt(raw, 10) : NaN;
+            return Number.isFinite(parsed) ? parsed : null;
+        } catch (e) {
+            return null;
+        }
+    };
+
+    const setConsoleHeight = (h, { save = false } = {}) => {
+        const clamped = clampHeight(h);
+        drawer.style.setProperty('--console-height', `${clamped}px`);
+        if (save) persistHeight(clamped);
+        return clamped;
+    };
+
+    // Restore persisted height if available
+    const initialPersisted = readPersistedHeight();
+    if (initialPersisted !== null) {
+        const applied = setConsoleHeight(initialPersisted);
+        isMaximized = applied >= getMaximizedHeight() - 12;
+        if (!isMaximized) savedRestoreHeight = applied;
+    } else {
+        savedRestoreHeight = getDefaultHeight();
+    }
+    updateMaxBtn();
+
+    const toggleMaximize = () => {
+        if (isMaximized) {
+            const restore = savedRestoreHeight !== null ? savedRestoreHeight : getDefaultHeight();
+            isMaximized = false;
+            setConsoleHeight(restore, { save: true });
+        } else {
+            const current = drawer.getBoundingClientRect().height || readPersistedHeight() || getDefaultHeight();
+            savedRestoreHeight = clampHeight(current);
+            isMaximized = true;
+            setConsoleHeight(getMaximizedHeight(), { save: false });
+        }
+        updateMaxBtn();
+    };
+
+    let dragging = false;
+    let activePointerId = null;
+
+    const endDrag = () => {
+        if (!dragging) return;
+        dragging = false;
+        activePointerId = null;
+        drawer.classList.remove('resizing');
+        document.body.classList.remove('console-resizing');
+        window.removeEventListener('pointermove', onPointerMove);
+        window.removeEventListener('pointerup', onPointerUp);
+        window.removeEventListener('pointercancel', onPointerUp);
+        const finalHeight = clampHeight(drawer.getBoundingClientRect().height);
+        setConsoleHeight(finalHeight, { save: true });
+        isMaximized = finalHeight >= getMaximizedHeight() - 12;
+        if (!isMaximized) savedRestoreHeight = finalHeight;
+        updateMaxBtn();
+    };
+
+    const onPointerMove = (e) => {
+        if (!dragging) return;
+        if (activePointerId !== null && e.pointerId !== activePointerId) return;
+        const newHeight = clampHeight(window.innerHeight - e.clientY);
+        drawer.style.setProperty('--console-height', `${newHeight}px`);
+    };
+
+    const onPointerUp = (e) => {
+        if (activePointerId !== null && e.pointerId !== activePointerId) return;
+        endDrag();
+    };
+
+    handle.addEventListener('pointerdown', (e) => {
+        if (e.button !== undefined && e.button !== 0) return;
+        e.preventDefault();
+        dragging = true;
+        activePointerId = e.pointerId;
+        drawer.classList.add('resizing');
+        document.body.classList.add('console-resizing');
+        window.addEventListener('pointermove', onPointerMove);
+        window.addEventListener('pointerup', onPointerUp);
+        window.addEventListener('pointercancel', onPointerUp);
+    });
+
+    handle.addEventListener('dblclick', () => {
+        toggleMaximize();
+    });
+
+    handle.addEventListener('keydown', (e) => {
+        const current = drawer.getBoundingClientRect().height || readPersistedHeight() || getDefaultHeight();
+        let next = null;
+        if (e.key === 'ArrowUp') next = current + 32;
+        else if (e.key === 'ArrowDown') next = current - 32;
+        else if (e.key === 'Home') next = getMaxHeight();
+        else if (e.key === 'End') next = CONSOLE_MIN_HEIGHT;
+        if (next !== null) {
+            e.preventDefault();
+            const applied = setConsoleHeight(next, { save: true });
+            isMaximized = applied >= getMaximizedHeight() - 12;
+            if (!isMaximized) savedRestoreHeight = applied;
+            updateMaxBtn();
+        }
+    });
+
+    if (maxBtn) {
+        maxBtn.addEventListener('click', toggleMaximize);
+    }
+
+    window.addEventListener('resize', () => {
+        const inlineVal = drawer.style.getPropertyValue('--console-height');
+        if (!inlineVal) return;
+        const parsed = parseInt(inlineVal, 10);
+        if (!Number.isFinite(parsed)) return;
+        const clamped = clampHeight(parsed);
+        if (clamped !== parsed) {
+            drawer.style.setProperty('--console-height', `${clamped}px`);
+        }
+    });
+}
+
 /**
  * Open the console/drawer for a model's logs
  */
@@ -2256,6 +2416,7 @@ function openConsole(modelId) {
     }
 
     appState.activeLogModel = modelId;
+    appState.consoleFirstLoad = true;
     const model = appState.models.find(m => m.id === modelId);
 
     const modelLabel = document.getElementById('current-log-model') || document.getElementById('console-model-label');
@@ -2298,8 +2459,10 @@ async function pollLogs() {
 
         const content = document.getElementById('console-content');
         const body = document.getElementById('console-body');
+        const nearBottom = appState.consoleFirstLoad || !body || (body.scrollHeight - body.scrollTop - body.clientHeight < 48);
         if (content) content.textContent = data.logs || 'Server log is empty.';
-        if (body) body.scrollTop = body.scrollHeight;
+        if (body && nearBottom) body.scrollTop = body.scrollHeight;
+        appState.consoleFirstLoad = false;
     } catch (err) {
         console.error('Logs polling error:', err);
     }

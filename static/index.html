@@ -9,13 +9,13 @@
     <link href="https://fonts.googleapis.com/css2?family=Fira+Code:wght@400;500;700&family=Outfit:wght@300;400;600;800&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css">
     <link rel="icon" type="image/png" href="logo.png">
-    <link rel="stylesheet" href="variables.css">
-    <link rel="stylesheet" href="base.css">
-    <link rel="stylesheet" href="dashboard.css">
-    <link rel="stylesheet" href="cards.css">
-    <link rel="stylesheet" href="playground.css">
-    <link rel="stylesheet" href="config.css">
-    <link rel="stylesheet" href="footer.css">
+    <link rel="stylesheet" href="variables.css?v=13">
+    <link rel="stylesheet" href="base.css?v=13">
+    <link rel="stylesheet" href="dashboard.css?v=13">
+    <link rel="stylesheet" href="cards.css?v=13">
+    <link rel="stylesheet" href="playground.css?v=13">
+    <link rel="stylesheet" href="config.css?v=13">
+    <link rel="stylesheet" href="footer.css?v=13">
 </head>
 <body>
     <div class="glow-overlay"></div>
@@ -199,12 +199,16 @@
 
     <!-- Console / Live Logs Drawer -->
     <div id="logs-drawer" class="console-drawer">
+        <div id="console-resize-handle" class="console-resize-handle" role="separator" aria-orientation="horizontal" aria-label="Drag to resize logs panel" title="Drag to resize (double-click to toggle height)" tabindex="0">
+            <span class="console-resize-grip"></span>
+        </div>
         <div class="console-header">
             <div class="console-title">
                 <i class="fa-solid fa-terminal"></i>
                 <span>CONSOLE OUTPUT: <span id="current-log-model" class="glow-text">None</span></span>
             </div>
             <div class="console-controls">
+                <button id="btn-maximize-console" class="console-btn" title="Expand logs panel" aria-label="Expand logs panel"><i class="fa-solid fa-up-right-and-down-left-from-center"></i></button>
                 <button id="btn-close-console" class="console-btn close-btn" title="Close console"><i class="fa-solid fa-xmark"></i></button>
             </div>
         </div>
@@ -684,7 +688,7 @@
                     <i class="fa-solid fa-gauge-high" style="color: var(--amd-neon);"></i>
                     BENCHMARK: <span id="benchmark-model-title" class="glow-text">--</span>
                 </div>
-                <button id="btn-close-benchmark" class="btn-close-modal" aria-label="Close benchmark modal">
+                <button id="btn-close-benchmark" class="config-modal-close" aria-label="Close benchmark modal">
                     <i class="fa-solid fa-xmark"></i>
                 </button>
             </div>
@@ -807,6 +811,6 @@
         }
     </style>
 
-    <script src="index.js?v=12"></script>
+    <script src="index.js?v=13"></script>
 </body>
 </html>
