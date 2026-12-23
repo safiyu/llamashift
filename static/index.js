@@ -17,6 +17,14 @@ let appState = {
     gpus: { nvidia: null, amd: null, metal: null, gpus: [] },
     dataDir: '~/models',
     binaryPath: '',
+    binaryExists: true,
+    detectedBinary: '',
+    detectedBinaries: [],
+    dataDirModels: [],
+    modelTemplates: [],
+    templateCategory: 'all',
+    templateSearch: '',
+    envCheckEvaluated: false,
     availableDevices: [],
     activeLogModel: null,
     logModelUserPinned: false,
@@ -172,13 +180,17 @@ const GAUGE_CIRCUMFERENCE = 251;
 document.addEventListener('DOMContentLoaded', () => {
     initUI();
     initConfigEditor();
+    initEnvCheckModal();
     initModelRemoval();
     initModelsToolbar(); // Search + filter chips for the switchboard
     updateWsStatusPill('connecting');
     fetchAppVersion();
-    populateDeviceSelectors();
-    fetchSystemState(true).finally(() => {
+    Promise.all([
+        populateDeviceSelectors(),
+        fetchSystemState(true),
+    ]).finally(() => {
         connectTelemetryWS();
+        evaluateEnvironmentChecks();
     });
 
     window.addEventListener('beforeunload', disconnectTelemetryWS);
@@ -1342,7 +1354,11 @@ async function fetchSystemState(forceRender = false) {
                 serverMode = configData.mode || serverMode;
                 if (configData.wsPort) appState.wsPort = configData.wsPort;
                 if (configData.dataDir) appState.dataDir = configData.dataDir;
-                if (configData.binaryPath) appState.binaryPath = configData.binaryPath;
+                if (typeof configData.binaryPath === 'string') appState.binaryPath = configData.binaryPath;
+                if (typeof configData.binaryExists === 'boolean') appState.binaryExists = configData.binaryExists;
+                if (typeof configData.detectedBinary === 'string') appState.detectedBinary = configData.detectedBinary;
+                if (Array.isArray(configData.detectedBinaries)) appState.detectedBinaries = configData.detectedBinaries;
+                if (Array.isArray(configData.dataDirModels)) appState.dataDirModels = configData.dataDirModels;
             }
         } catch (e) { /* keep existing */ }
 
@@ -3301,9 +3317,43 @@ function initConfigEditor() {
     const btnFormat = document.getElementById('btn-format-config');
     const btnReload = document.getElementById('btn-reload-config');
     const btnSave = document.getElementById('btn-save-config-editor');
+    const btnToggleTemplates = document.getElementById('btn-toggle-templates');
+    const btnDetectBinary = document.getElementById('btn-detect-binary');
+    const templatesPanel = document.getElementById('config-templates-panel');
+    const templateSearch = document.getElementById('template-search-input');
+    const templateChips = document.getElementById('template-category-chips');
 
     if (btnClose) btnClose.addEventListener('click', () => closeModal('config-editor-overlay'));
     if (btnCancel) btnCancel.addEventListener('click', () => closeModal('config-editor-overlay'));
+
+    if (btnToggleTemplates && templatesPanel) {
+        btnToggleTemplates.addEventListener('click', () => {
+            const collapsed = templatesPanel.classList.toggle('collapsed');
+            btnToggleTemplates.classList.toggle('active', !collapsed);
+        });
+    }
+
+    if (btnDetectBinary) {
+        btnDetectBinary.addEventListener('click', handleDetectBinaryInEditor);
+    }
+
+    if (templateSearch) {
+        templateSearch.addEventListener('input', () => {
+            appState.templateSearch = templateSearch.value;
+            renderModelTemplates();
+        });
+    }
+
+    if (templateChips) {
+        templateChips.addEventListener('click', (e) => {
+            const chip = e.target.closest('.template-chip');
+            if (!chip) return;
+            templateChips.querySelectorAll('.template-chip').forEach(c => c.classList.remove('active'));
+            chip.classList.add('active');
+            appState.templateCategory = chip.dataset.category || 'all';
+            renderModelTemplates();
+        });
+    }
 
     if (textarea) {
         // Tab key support - insert 4 spaces
@@ -3350,7 +3400,295 @@ function initConfigEditor() {
 
 async function openConfigEditor() {
     openModal('config-editor-overlay');
-    await loadRawConfig(false);
+    await Promise.all([
+        loadRawConfig(false),
+        loadModelTemplates(),
+    ]);
+}
+
+async function handleDetectBinaryInEditor() {
+    const textarea = document.getElementById('config-editor-textarea');
+    if (!textarea) return;
+    try {
+        const res = await apiFetch('/api/config');
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const cfg = await res.json();
+        const detected = cfg.detectedBinary || (Array.isArray(cfg.detectedBinaries) && cfg.detectedBinaries[0]) || '';
+        appState.detectedBinary = detected;
+        appState.detectedBinaries = Array.isArray(cfg.detectedBinaries) ? cfg.detectedBinaries : [];
+        appState.binaryExists = !!cfg.binaryExists;
+
+        if (!detected) {
+            showToast('llama-server was not found on this machine. Please install llama.cpp first.', 'error');
+            evaluateEnvironmentChecks({ force: true });
+            return;
+        }
+
+        let parsed;
+        try {
+            parsed = JSON.parse(textarea.value);
+        } catch (err) {
+            showToast('Fix JSON syntax errors before updating binaryPath', 'error');
+            return;
+        }
+        parsed.binaryPath = detected;
+        textarea.value = JSON.stringify(parsed, null, 4);
+        validateConfigEditorContent();
+        showToast(`Detected llama-server: ${detected}`, 'success');
+    } catch (err) {
+        showToast('Error detecting llama-server: ' + err.message, 'error');
+    }
+}
+
+async function loadModelTemplates() {
+    const listEl = document.getElementById('config-templates-list');
+    if (!listEl) return;
+    if (Array.isArray(appState.modelTemplates) && appState.modelTemplates.length > 0) {
+        renderModelTemplates();
+        return;
+    }
+    try {
+        const res = await apiFetch('/api/templates');
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        appState.modelTemplates = Array.isArray(data.templates) ? data.templates : [];
+        renderModelTemplates();
+    } catch (err) {
+        listEl.innerHTML = `<div class="templates-empty">Failed to load templates: ${escapeHtml(err.message)}</div>`;
+    }
+}
+
+function renderModelTemplates() {
+    const listEl = document.getElementById('config-templates-list');
+    if (!listEl) return;
+    const all = Array.isArray(appState.modelTemplates) ? appState.modelTemplates : [];
+    const cat = appState.templateCategory || 'all';
+    const q = (appState.templateSearch || '').trim().toLowerCase();
+
+    const filtered = all.filter(tpl => {
+        if (cat !== 'all' && tpl.category !== cat) return false;
+        if (!q) return true;
+        const hay = `${tpl.name} ${tpl.id} ${tpl.category} ${tpl.vramHint} ${tpl.summary}`.toLowerCase();
+        return hay.includes(q);
+    });
+
+    if (filtered.length === 0) {
+        listEl.innerHTML = '<div class="templates-empty">No templates match your search.</div>';
+        return;
+    }
+
+    listEl.innerHTML = '';
+    filtered.forEach(tpl => {
+        const card = document.createElement('div');
+        card.className = 'template-card';
+        card.innerHTML = `
+            <div class="template-card-top">
+                <div class="template-card-name">${escapeHtml(tpl.name)}</div>
+                <button type="button" class="btn-insert-template" title="Insert ${escapeHtml(tpl.name)} into config.json">
+                    <i class="fa-solid fa-plus"></i> Add
+                </button>
+            </div>
+            <div class="template-card-meta">
+                <span class="template-badge">${escapeHtml(tpl.category)}</span>
+                <span class="template-badge template-badge-vram">${escapeHtml(tpl.vramHint)}</span>
+                <span class="template-badge">${Math.round((tpl.config?.ctxSize || 0) / 1024)}k ctx</span>
+            </div>
+            <p class="template-card-desc">${escapeHtml(tpl.summary)}</p>
+        `;
+        const btn = card.querySelector('.btn-insert-template');
+        if (btn) btn.addEventListener('click', () => insertModelTemplateIntoEditor(tpl));
+        listEl.appendChild(card);
+    });
+}
+
+function insertModelTemplateIntoEditor(tpl) {
+    const textarea = document.getElementById('config-editor-textarea');
+    if (!textarea || !tpl || !tpl.config) return;
+
+    let parsed;
+    try {
+        parsed = JSON.parse(textarea.value);
+    } catch (err) {
+        showToast('Fix JSON syntax errors before inserting a template', 'error');
+        return;
+    }
+
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        showToast('Config root must be a JSON object', 'error');
+        return;
+    }
+    if (!parsed.models || typeof parsed.models !== 'object' || Array.isArray(parsed.models)) {
+        parsed.models = {};
+    }
+
+    // Generate unique model key
+    let modelId = tpl.id;
+    let suffix = 2;
+    while (Object.prototype.hasOwnProperty.call(parsed.models, modelId)) {
+        modelId = `${tpl.id}_${suffix++}`;
+    }
+
+    // Pick best detected device or CPU0 fallback
+    const firstGpu = Array.isArray(appState.availableDevices) && appState.availableDevices.length > 0
+        ? appState.availableDevices[0]
+        : null;
+    let devices = ['CPU0'];
+    let gpuLabel = 'CPU';
+    let hasGpu = false;
+    if (firstGpu && firstGpu.id) {
+        const parts = String(firstGpu.id).split('-');
+        const idx = parts.length > 1 ? parts[parts.length - 1] : '0';
+        if (firstGpu.type === 'nvidia') {
+            devices = [`CUDA${idx}`];
+            gpuLabel = firstGpu.name || `NVIDIA GPU ${idx}`;
+            hasGpu = true;
+        } else if (firstGpu.type === 'amd') {
+            devices = [`ROCm${idx}`];
+            gpuLabel = firstGpu.name || `AMD GPU ${idx}`;
+            hasGpu = true;
+        } else if (firstGpu.type === 'metal') {
+            devices = [`Metal${idx}`];
+            gpuLabel = firstGpu.name || 'Apple Metal';
+            hasGpu = true;
+        }
+    }
+
+    // Pick port cleanly
+    const mode = parsed.mode || 'single_port';
+    const masterPort = parseIntOrDefault(parsed.masterPort, 9000);
+    const tplCfg = Object.assign({}, tpl.config);
+    let port = masterPort;
+    if (mode === 'multi_port' || tplCfg.dedicated) {
+        const usedPorts = new Set(
+            Object.values(parsed.models)
+                .map(m => parseIntOrDefault(m && m.port, 0))
+                .filter(Boolean)
+        );
+        port = parseIntOrDefault(tplCfg.port, masterPort);
+        while (usedPorts.has(port)) port += 1;
+    }
+
+    const entry = Object.assign({}, tplCfg, {
+        id: modelId,
+        gpu: gpuLabel,
+        devices,
+        port,
+        endpoint: `http://localhost:${port}/v1`,
+    });
+    if (!hasGpu) {
+        entry.nGpuLayers = 0;
+    }
+
+    parsed.models[modelId] = entry;
+    const formatted = JSON.stringify(parsed, null, 4);
+    textarea.value = formatted;
+    validateConfigEditorContent();
+
+    // Scroll & highlight the inserted key inside the editor
+    const needle = `"${modelId}":`;
+    const pos = formatted.indexOf(needle);
+    if (pos >= 0) {
+        textarea.focus();
+        textarea.setSelectionRange(pos, pos + needle.length);
+        const lineBefore = formatted.slice(0, pos).split('\n').length;
+        const approxLineHeight = 21.7;
+        textarea.scrollTop = Math.max(0, (lineBefore - 4) * approxLineHeight);
+    }
+
+    showToast(`Added "${modelId}" template — update "filename" if needed, then click Save & Apply.`, 'success');
+}
+
+// ========================================= //
+// Startup Environment Check Modal           //
+// ========================================= //
+
+const ENV_CHECK_DISMISS_KEY = 'llamashift_env_check_dismissed';
+
+function initEnvCheckModal() {
+    const btnClose = document.getElementById('btn-close-env-check');
+    const btnDismiss = document.getElementById('btn-env-dismiss');
+    const btnOpenConfig = document.getElementById('btn-env-open-config');
+    const btnRecheck = document.getElementById('btn-env-recheck');
+
+    const closeAndMaybeRemember = () => {
+        const dontShow = document.getElementById('env-check-dont-show');
+        const overlay = document.getElementById('env-check-overlay');
+        if (dontShow && dontShow.checked && overlay && overlay.dataset.signature) {
+            try {
+                localStorage.setItem(ENV_CHECK_DISMISS_KEY, overlay.dataset.signature);
+            } catch (e) { /* private mode */ }
+        }
+        closeModal('env-check-overlay');
+    };
+
+    if (btnClose) btnClose.addEventListener('click', closeAndMaybeRemember);
+    if (btnDismiss) btnDismiss.addEventListener('click', closeAndMaybeRemember);
+    if (btnOpenConfig) {
+        btnOpenConfig.addEventListener('click', () => {
+            closeModal('env-check-overlay');
+            openConfigEditor();
+        });
+    }
+    if (btnRecheck) {
+        btnRecheck.addEventListener('click', async () => {
+            btnRecheck.disabled = true;
+            try {
+                await Promise.all([populateDeviceSelectors(), fetchSystemState(false)]);
+                evaluateEnvironmentChecks({ force: true });
+            } finally {
+                btnRecheck.disabled = false;
+            }
+        });
+    }
+}
+
+function evaluateEnvironmentChecks({ force = false } = {}) {
+    if (!force && appState.envCheckEvaluated) return;
+    if (appState.authModalOpen) return;
+    appState.envCheckEvaluated = true;
+
+    const missingBinary = appState.binaryExists === false
+        && (!Array.isArray(appState.detectedBinaries) || appState.detectedBinaries.length === 0);
+
+    const hasGpuDevice = Array.isArray(appState.availableDevices) && appState.availableDevices.length > 0;
+    const g = appState.gpus || {};
+    const hasGpuTelemetry = Boolean(
+        g.nvidia || g.amd || g.metal || (Array.isArray(g.gpus) && g.gpus.length > 0)
+    );
+    const noGpu = !hasGpuDevice && !hasGpuTelemetry;
+
+    const signature = [
+        missingBinary ? 'no_binary' : '',
+        noGpu ? 'no_gpu' : '',
+    ].filter(Boolean).join('|');
+
+    if (!signature) {
+        if (force) {
+            closeModal('env-check-overlay');
+            showToast('All checks passed! llama.cpp and GPU ready.', 'success');
+        }
+        return;
+    }
+
+    if (!force) {
+        try {
+            if (localStorage.getItem(ENV_CHECK_DISMISS_KEY) === signature) {
+                return;
+            }
+        } catch (e) { /* private mode */ }
+    }
+
+    const overlay = document.getElementById('env-check-overlay');
+    const noBinaryCard = document.getElementById('env-check-no-binary');
+    const noGpuCard = document.getElementById('env-check-no-gpu');
+    const dontShow = document.getElementById('env-check-dont-show');
+
+    if (noBinaryCard) noBinaryCard.style.display = missingBinary ? 'flex' : 'none';
+    if (noGpuCard) noGpuCard.style.display = noGpu ? 'flex' : 'none';
+    if (dontShow) dontShow.checked = false;
+    if (overlay) overlay.dataset.signature = signature;
+
+    openModal('env-check-overlay');
 }
 
 async function loadRawConfig(notify = false) {

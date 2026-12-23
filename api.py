@@ -119,7 +119,8 @@ class SwitcherAPIHandler(http.server.BaseHTTPRequestHandler):
     _ALLOWED_MODEL_EXTS = (".gguf", ".bin", ".mmproj")
 
     def _default_binary_path(self):
-        return shutil.which("llama-server") or "llama-server"
+        from config import detect_llama_server_binary
+        return detect_llama_server_binary() or "llama-server"
 
     def _read_request_body(self, max_bytes):
         """Read HTTP body supporting Content-Length and Transfer-Encoding: chunked.
@@ -305,6 +306,8 @@ class SwitcherAPIHandler(http.server.BaseHTTPRequestHandler):
             self.handle_api_models_get()
         elif path == "/api/devices":
             self.handle_api_devices()
+        elif path == "/api/templates":
+            self.handle_api_templates()
         elif path == "/api/mcp":
             self.handle_api_mcp_status()
         elif path == "/api/files":
@@ -705,8 +708,13 @@ class SwitcherAPIHandler(http.server.BaseHTTPRequestHandler):
     # ─── API Handlers ────────────────────────────────────────────────────
 
     def handle_api_config_get(self):
-        from config import _CONFIG, get_global_mode, get_ws_port, get_mcp_port
-        binary_path = _CONFIG.get("binaryPath") or self._default_binary_path()
+        from config import (
+            _CONFIG, get_global_mode, get_ws_port, get_mcp_port,
+            detect_llama_server_binary, detect_llama_server_candidates,
+        )
+        detected_binaries = detect_llama_server_candidates()
+        detected_binary = detected_binaries[0] if detected_binaries else ""
+        binary_path = _CONFIG.get("binaryPath") or detected_binary or self._default_binary_path()
         data_dir = _CONFIG.get("dataDir", "~/models")
         expanded_data_dir = os.path.expanduser(data_dir)
         try:
@@ -726,6 +734,8 @@ class SwitcherAPIHandler(http.server.BaseHTTPRequestHandler):
             "binaryPath": binary_path,
             "binaryExists": os.path.isfile(binary_path)
                             and os.access(binary_path, os.X_OK),
+            "detectedBinary": detected_binary,
+            "detectedBinaries": detected_binaries,
             "dataDir": data_dir,
             "dataDirExists": os.path.isdir(expanded_data_dir),
             "dataDirModels": data_dir_models,
@@ -1053,6 +1063,10 @@ class SwitcherAPIHandler(http.server.BaseHTTPRequestHandler):
         from process import get_available_devices
         devices = get_available_devices()
         self.send_json_response(devices)
+
+    def handle_api_templates(self):
+        from config import MODEL_TEMPLATES
+        self.send_json_response({"templates": MODEL_TEMPLATES})
 
     def handle_api_logs(self, query):
         from config import MODELS

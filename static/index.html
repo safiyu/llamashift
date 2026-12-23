@@ -9,13 +9,13 @@
     <link href="https://fonts.googleapis.com/css2?family=Fira+Code:wght@400;500;700&family=Outfit:wght@300;400;600;800&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css">
     <link rel="icon" type="image/png" href="logo.png">
-    <link rel="stylesheet" href="variables.css?v=20">
-    <link rel="stylesheet" href="base.css?v=20">
-    <link rel="stylesheet" href="dashboard.css?v=20">
-    <link rel="stylesheet" href="cards.css?v=20">
-    <link rel="stylesheet" href="playground.css?v=20">
-    <link rel="stylesheet" href="config.css?v=20">
-    <link rel="stylesheet" href="footer.css?v=20">
+    <link rel="stylesheet" href="variables.css?v=21">
+    <link rel="stylesheet" href="base.css?v=21">
+    <link rel="stylesheet" href="dashboard.css?v=21">
+    <link rel="stylesheet" href="cards.css?v=21">
+    <link rel="stylesheet" href="playground.css?v=21">
+    <link rel="stylesheet" href="config.css?v=21">
+    <link rel="stylesheet" href="footer.css?v=21">
 </head>
 <body>
     <div class="glow-overlay"></div>
@@ -623,7 +623,7 @@
 
     <!-- Config Editor Modal -->
     <div id="config-editor-overlay" class="modal-overlay">
-        <div class="config-modal config-editor-modal" style="max-width: 860px; width: 92vw;">
+        <div class="config-modal config-editor-modal" style="max-width: 1120px; width: 95vw;">
             <div class="config-modal-header">
                 <div class="config-modal-title">
                     <i class="fa-solid fa-file-code" style="color: var(--neon-cyan);"></i>
@@ -632,11 +632,17 @@
                 <button id="btn-close-config-editor" class="config-modal-close">&times;</button>
             </div>
             <div class="config-editor-toolbar">
-                <div class="toolbar-left" style="display: flex; gap: 8px;">
-                    <button id="btn-format-config" class="btn btn-secondary" style="font-size: 0.8rem; padding: 6px 12px;" title="Auto-format JSON with 4-space indentation">
+                <div class="toolbar-left" style="display: flex; gap: 8px; flex-wrap: wrap;">
+                    <button id="btn-toggle-templates" class="btn btn-secondary active" style="font-size: 0.75rem; padding: 6px 12px;" title="Show or hide model templates sidebar">
+                        <i class="fa-solid fa-layer-group"></i> Templates
+                    </button>
+                    <button id="btn-detect-binary" class="btn btn-secondary" style="font-size: 0.75rem; padding: 6px 12px;" title="Auto-detect installed llama-server binary and fill binaryPath">
+                        <i class="fa-solid fa-magnifying-glass-location"></i> Detect llama-server
+                    </button>
+                    <button id="btn-format-config" class="btn btn-secondary" style="font-size: 0.75rem; padding: 6px 12px;" title="Auto-format JSON with 4-space indentation">
                         <i class="fa-solid fa-wand-magic-sparkles"></i> Format JSON
                     </button>
-                    <button id="btn-reload-config" class="btn btn-secondary" style="font-size: 0.8rem; padding: 6px 12px;" title="Discard unsaved changes and reload from server">
+                    <button id="btn-reload-config" class="btn btn-secondary" style="font-size: 0.75rem; padding: 6px 12px;" title="Discard unsaved changes and reload from server">
                         <i class="fa-solid fa-rotate"></i> Reload
                     </button>
                 </div>
@@ -646,8 +652,33 @@
                     </span>
                 </div>
             </div>
-            <div class="config-editor-body">
-                <textarea id="config-editor-textarea" spellcheck="false" autocomplete="off" autocapitalize="off" placeholder="Loading configuration..."></textarea>
+            <div class="config-editor-workspace">
+                <aside id="config-templates-panel" class="config-templates-panel" aria-label="Model templates">
+                    <div class="templates-header">
+                        <div class="templates-title">
+                            <i class="fa-solid fa-sparkles"></i> MODEL TEMPLATES
+                        </div>
+                        <div class="templates-search-wrap">
+                            <i class="fa-solid fa-magnifying-glass"></i>
+                            <input type="text" id="template-search-input" placeholder="Search Qwen, Gemma, Llama..." autocomplete="off" spellcheck="false">
+                        </div>
+                        <div class="templates-chips" id="template-category-chips">
+                            <button type="button" class="template-chip active" data-category="all">All</button>
+                            <button type="button" class="template-chip" data-category="general">General</button>
+                            <button type="button" class="template-chip" data-category="coding">Coding</button>
+                            <button type="button" class="template-chip" data-category="reasoning">Reasoning</button>
+                            <button type="button" class="template-chip" data-category="vision">Vision</button>
+                            <button type="button" class="template-chip" data-category="small">Small</button>
+                            <button type="button" class="template-chip" data-category="embeddings">Embed</button>
+                        </div>
+                    </div>
+                    <div id="config-templates-list" class="templates-list">
+                        <div class="templates-empty">Loading model templates...</div>
+                    </div>
+                </aside>
+                <div class="config-editor-body">
+                    <textarea id="config-editor-textarea" spellcheck="false" autocomplete="off" autocapitalize="off" placeholder="Loading configuration..."></textarea>
+                </div>
             </div>
             <div class="config-editor-statusbar">
                 <span id="config-editor-lines">Lines: 1</span>
@@ -663,6 +694,71 @@
                 <button id="btn-save-config-editor" class="btn btn-glow btn-start">
                     <i class="fa-solid fa-floppy-disk"></i> Save & Apply
                 </button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Startup Environment Check Modal -->
+    <div id="env-check-overlay" class="modal-overlay">
+        <div class="config-modal" style="max-width: 560px; width: 92vw;">
+            <div class="config-modal-header">
+                <div class="config-modal-title">
+                    <i class="fa-solid fa-triangle-exclamation" style="color: #f59e0b;"></i>
+                    SETUP CHECK
+                </div>
+                <button id="btn-close-env-check" class="config-modal-close" aria-label="Close setup check">&times;</button>
+            </div>
+            <div class="config-modal-body" style="gap: 0.85rem;">
+                <div id="env-check-no-binary" class="env-check-card env-check-warning" style="display: none;">
+                    <div class="env-check-card-title">
+                        <i class="fa-solid fa-download"></i> llama.cpp (<code>llama-server</code>) Not Found
+                    </div>
+                    <p>
+                        LlamaShift could not find an executable <code>llama-server</code> on this machine.
+                        Please download or build <strong>llama.cpp</strong> first, then click <strong>Re-check</strong>
+                        or set <code>binaryPath</code> in the Config Editor.
+                    </p>
+                    <div class="env-check-actions">
+                        <a class="env-check-link" href="https://github.com/ggml-org/llama.cpp/releases" target="_blank" rel="noopener noreferrer">
+                            <i class="fa-solid fa-arrow-up-right-from-square"></i> Download llama.cpp Releases
+                        </a>
+                        <a class="env-check-link env-check-link-secondary" href="https://github.com/ggml-org/llama.cpp#build" target="_blank" rel="noopener noreferrer">
+                            Build Instructions
+                        </a>
+                    </div>
+                </div>
+
+                <div id="env-check-no-gpu" class="env-check-card env-check-info" style="display: none;">
+                    <div class="env-check-card-title">
+                        <i class="fa-solid fa-microchip"></i> No Graphics Card (GPU) Detected
+                    </div>
+                    <p>
+                        No supported NVIDIA (CUDA), AMD (ROCm), or Apple Metal GPU was detected.
+                        You can still run smaller GGUF models on CPU using <code>CPU0</code> with <code>nGpuLayers: 0</code>.
+                    </p>
+                    <p class="env-check-hint">
+                        If you do have a GPU installed, verify drivers with <code>nvidia-smi</code> (NVIDIA) or
+                        <code>amd-smi</code> / <code>rocminfo</code> (AMD on Linux).
+                    </p>
+                </div>
+
+                <label class="env-check-dismiss-row">
+                    <input type="checkbox" id="env-check-dont-show">
+                    <span>Don't show this popup again for these warnings</span>
+                </label>
+            </div>
+            <div class="config-modal-footer" style="flex-wrap: wrap; gap: 0.5rem;">
+                <button id="btn-env-recheck" class="btn btn-secondary" style="min-width: auto;">
+                    <i class="fa-solid fa-rotate"></i> Re-check
+                </button>
+                <div style="display: flex; gap: 0.5rem; margin-left: auto;">
+                    <button id="btn-env-open-config" class="btn btn-secondary" style="min-width: auto;">
+                        <i class="fa-solid fa-file-code"></i> Open Config Editor
+                    </button>
+                    <button id="btn-env-dismiss" class="btn btn-start" style="min-width: auto;">
+                        <i class="fa-solid fa-check"></i> Got It
+                    </button>
+                </div>
             </div>
         </div>
     </div>
@@ -845,6 +941,6 @@
         </div>
     </footer>
 
-    <script src="index.js?v=20"></script>
+    <script src="index.js?v=21"></script>
 </body>
 </html>

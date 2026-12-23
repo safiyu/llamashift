@@ -8,6 +8,7 @@ import json
 import os
 import platform
 import re
+import shutil
 import subprocess
 import tempfile
 import threading
@@ -228,6 +229,394 @@ def get_drain_timeout():
 
 CONFIG_TEMPLATE = "config.json.template"
 
+_BINARY_PLACEHOLDERS = ("", "/path/to/llama-server", "path/to/llama-server")
+
+MODEL_TEMPLATES = [
+    {
+        "id": "qwen3_32b",
+        "name": "Qwen 3 32B",
+        "category": "general",
+        "vramHint": "~20 GB (Q4_K_M)",
+        "summary": "Strong general-purpose, reasoning, and tool-calling model.",
+        "config": {
+            "name": "Qwen 3 32B",
+            "size": "20GB",
+            "desc": "Alibaba Qwen 3 32B — strong general, reasoning, and agentic tool use",
+            "filename": "Qwen3-32B-Q4_K_M.gguf",
+            "port": 9000,
+            "ctxSize": 32768,
+            "nParallel": 1,
+            "nGpuLayers": 99,
+            "batchSize": 2048,
+            "temperature": 0.6,
+            "topP": 0.95,
+            "maxTokens": 8192,
+            "kvQuant": "q8_0",
+            "flashAttention": True,
+            "extraArgs": ["--jinja"],
+        },
+    },
+    {
+        "id": "qwen3_coder_30b",
+        "name": "Qwen 3 Coder 30B-A3B",
+        "category": "coding",
+        "vramHint": "~19 GB (Q4_K_M)",
+        "summary": "Fast MoE coding assistant tuned for SWE and repository tasks.",
+        "config": {
+            "name": "Qwen 3 Coder 30B-A3B",
+            "size": "19GB",
+            "desc": "Qwen 3 Coder 30B-A3B MoE — fast long-context coding and tool use",
+            "filename": "Qwen3-Coder-30B-A3B-Instruct-Q4_K_M.gguf",
+            "port": 9000,
+            "ctxSize": 65536,
+            "nParallel": 1,
+            "nGpuLayers": 99,
+            "batchSize": 2048,
+            "temperature": 0.2,
+            "topP": 0.9,
+            "maxTokens": 8192,
+            "kvQuant": "q8_0",
+            "flashAttention": True,
+            "extraArgs": ["--jinja"],
+        },
+    },
+    {
+        "id": "qwen25_7b",
+        "name": "Qwen 2.5 7B Instruct",
+        "category": "small",
+        "vramHint": "~5 GB (Q4_K_M)",
+        "summary": "Lightweight, responsive all-rounder for 8 GB GPUs or laptops.",
+        "config": {
+            "name": "Qwen 2.5 7B Instruct",
+            "size": "5GB",
+            "desc": "Compact 7B instruction model — fast on 8 GB GPUs",
+            "filename": "qwen2.5-7b-instruct-q4_k_m.gguf",
+            "port": 9000,
+            "ctxSize": 32768,
+            "nParallel": 2,
+            "nGpuLayers": 99,
+            "batchSize": 2048,
+            "temperature": 0.7,
+            "topP": 0.9,
+            "maxTokens": 4096,
+            "flashAttention": True,
+        },
+    },
+    {
+        "id": "gemma4_31b",
+        "name": "Gemma 4 31B-it Vision",
+        "category": "vision",
+        "vramHint": "~20 GB (Q4_K_M + mmproj)",
+        "summary": "Dense multimodal model supporting image and text prompts.",
+        "config": {
+            "name": "Gemma 4 31B-it Vision",
+            "size": "20.4GB",
+            "desc": "Google Gemma 4 31B-it — multimodal reasoning and vision",
+            "filename": "gemma-4-31B-it-UD-Q4_K_XL.gguf",
+            "mmproj": "mmproj-gemma-4-31B-it-BF16.gguf",
+            "port": 9000,
+            "ctxSize": 65536,
+            "nParallel": 1,
+            "nGpuLayers": 99,
+            "batchSize": 2048,
+            "temperature": 0.6,
+            "topP": 0.95,
+            "maxTokens": 8192,
+            "kvQuant": "q8_0",
+            "flashAttention": True,
+        },
+    },
+    {
+        "id": "gemma3_12b",
+        "name": "Gemma 3 12B-it",
+        "category": "general",
+        "vramHint": "~8 GB (Q4_K_M)",
+        "summary": "Balanced mid-size model ideal for 12–16 GB VRAM GPUs.",
+        "config": {
+            "name": "Gemma 3 12B-it",
+            "size": "8GB",
+            "desc": "Google Gemma 3 12B-it — balanced everyday assistant for 12 GB+ GPUs",
+            "filename": "google_gemma-3-12b-it-Q4_K_M.gguf",
+            "port": 9000,
+            "ctxSize": 32768,
+            "nParallel": 1,
+            "nGpuLayers": 99,
+            "batchSize": 2048,
+            "temperature": 0.7,
+            "topP": 0.9,
+            "maxTokens": 4096,
+            "flashAttention": True,
+        },
+    },
+    {
+        "id": "deepseek_r1_32b",
+        "name": "DeepSeek R1 Distill 32B",
+        "category": "reasoning",
+        "vramHint": "~20 GB (Q4_K_M)",
+        "summary": "Step-by-step chain-of-thought reasoning with DeepSeek tags.",
+        "config": {
+            "name": "DeepSeek R1 Distill 32B",
+            "size": "20GB",
+            "desc": "DeepSeek R1 Distill Qwen 32B — deep reasoning and math",
+            "filename": "DeepSeek-R1-Distill-Qwen-32B-Q4_K_M.gguf",
+            "port": 9000,
+            "ctxSize": 32768,
+            "nParallel": 1,
+            "nGpuLayers": 99,
+            "batchSize": 2048,
+            "temperature": 0.6,
+            "topP": 0.95,
+            "maxTokens": 8192,
+            "kvQuant": "q8_0",
+            "flashAttention": True,
+            "extraArgs": ["--reasoning-format", "deepseek"],
+        },
+    },
+    {
+        "id": "llama33_70b",
+        "name": "Llama 3.3 70B Instruct",
+        "category": "general",
+        "vramHint": "~40 GB (Q4_K_M)",
+        "summary": "Flagship 70B model for 48 GB+ workstation GPUs or multi-GPU.",
+        "config": {
+            "name": "Llama 3.3 70B Instruct",
+            "size": "40GB",
+            "desc": "Meta Llama 3.3 70B — flagship instruction model (multi-GPU / 48 GB+)",
+            "filename": "Llama-3.3-70B-Instruct-Q4_K_M.gguf",
+            "port": 9000,
+            "ctxSize": 32768,
+            "nParallel": 1,
+            "nGpuLayers": 99,
+            "batchSize": 1024,
+            "temperature": 0.6,
+            "topP": 0.9,
+            "maxTokens": 4096,
+            "kvQuant": "q4_0",
+            "flashAttention": True,
+        },
+    },
+    {
+        "id": "llama31_8b",
+        "name": "Llama 3.1 8B Instruct",
+        "category": "small",
+        "vramHint": "~5.5 GB (Q4_K_M)",
+        "summary": "Fast, dependable 8B classic for 8 GB GPUs and quick drafts.",
+        "config": {
+            "name": "Llama 3.1 8B Instruct",
+            "size": "5.5GB",
+            "desc": "Meta Llama 3.1 8B — fast general-purpose model for 8 GB GPUs",
+            "filename": "Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf",
+            "port": 9000,
+            "ctxSize": 32768,
+            "nParallel": 2,
+            "nGpuLayers": 99,
+            "batchSize": 2048,
+            "temperature": 0.7,
+            "topP": 0.9,
+            "maxTokens": 4096,
+            "flashAttention": True,
+        },
+    },
+    {
+        "id": "mistral_small_24b",
+        "name": "Mistral Small 3.1 24B",
+        "category": "general",
+        "vramHint": "~15 GB (Q4_K_M)",
+        "summary": "Crisp instruction following and reliable structured tool calls.",
+        "config": {
+            "name": "Mistral Small 3.1 24B",
+            "size": "15GB",
+            "desc": "Mistral Small 3.1 24B — fast 16–24 GB model with strong tool calling",
+            "filename": "Mistral-Small-3.1-24B-Instruct-Q4_K_M.gguf",
+            "port": 9000,
+            "ctxSize": 32768,
+            "nParallel": 1,
+            "nGpuLayers": 99,
+            "batchSize": 2048,
+            "temperature": 0.3,
+            "topP": 0.9,
+            "maxTokens": 4096,
+            "kvQuant": "q8_0",
+            "flashAttention": True,
+            "extraArgs": ["--jinja"],
+        },
+    },
+    {
+        "id": "devstral_24b",
+        "name": "Devstral 24B",
+        "category": "coding",
+        "vramHint": "~15 GB (Q4_K_M)",
+        "summary": "Agentic software engineering model built for multi-file edits.",
+        "config": {
+            "name": "Devstral 24B",
+            "size": "15GB",
+            "desc": "Mistral Devstral 24B — specialized agentic software engineering",
+            "filename": "Devstral-Small-24B-Q4_K_M.gguf",
+            "port": 9000,
+            "ctxSize": 65536,
+            "nParallel": 1,
+            "nGpuLayers": 99,
+            "batchSize": 2048,
+            "temperature": 0.15,
+            "topP": 0.9,
+            "maxTokens": 8192,
+            "kvQuant": "q8_0",
+            "flashAttention": True,
+            "extraArgs": ["--jinja"],
+        },
+    },
+    {
+        "id": "phi4_14b",
+        "name": "Phi-4 14B",
+        "category": "reasoning",
+        "vramHint": "~9 GB (Q4_K_M)",
+        "summary": "High-density STEM & reasoning model that fits 12 GB GPUs.",
+        "config": {
+            "name": "Phi-4 14B",
+            "size": "9GB",
+            "desc": "Microsoft Phi-4 14B — compact STEM and reasoning powerhouse",
+            "filename": "phi-4-Q4_K_M.gguf",
+            "port": 9000,
+            "ctxSize": 16384,
+            "nParallel": 1,
+            "nGpuLayers": 99,
+            "batchSize": 2048,
+            "temperature": 0.4,
+            "topP": 0.9,
+            "maxTokens": 4096,
+            "flashAttention": True,
+        },
+    },
+    {
+        "id": "gpt_oss_20b",
+        "name": "GPT-OSS 20B",
+        "category": "reasoning",
+        "vramHint": "~13 GB (Q4_K_M)",
+        "summary": "Open-weight reasoning and function-calling assistant for 16 GB+ GPUs.",
+        "config": {
+            "name": "GPT-OSS 20B",
+            "size": "13GB",
+            "desc": "Open-weight 20B reasoning & tool-use model",
+            "filename": "gpt-oss-20b-Q4_K_M.gguf",
+            "port": 9000,
+            "ctxSize": 65536,
+            "nParallel": 1,
+            "nGpuLayers": 99,
+            "batchSize": 2048,
+            "temperature": 0.6,
+            "topP": 0.95,
+            "maxTokens": 8192,
+            "kvQuant": "q8_0",
+            "flashAttention": True,
+            "extraArgs": ["--jinja"],
+        },
+    },
+    {
+        "id": "nomic_embed",
+        "name": "Nomic Embed Text v1.5",
+        "category": "embeddings",
+        "vramHint": "~0.5 GB (F16 / Q8_0)",
+        "summary": "Always-on dedicated embedding model for RAG and semantic search.",
+        "config": {
+            "name": "Nomic Embed Text v1.5",
+            "size": "0.5GB",
+            "desc": "Dedicated local embedding server for RAG and vector search",
+            "filename": "nomic-embed-text-v1.5.Q8_0.gguf",
+            "port": 9010,
+            "dedicated": True,
+            "ctxSize": 8192,
+            "nParallel": 4,
+            "nGpuLayers": 99,
+            "batchSize": 2048,
+            "temperature": 0.0,
+            "topP": 1.0,
+            "maxTokens": 512,
+            "extraArgs": ["--embedding", "--pooling", "mean"],
+        },
+    },
+]
+
+
+def detect_llama_server_candidates():
+    """Return deduplicated executable llama-server paths found on this machine."""
+    raw_candidates = []
+
+    for env_key in ("LLAMA_SERVER_BIN", "LLAMASHIFT_BINARY_PATH"):
+        val = (os.environ.get(env_key) or "").strip()
+        if val:
+            raw_candidates.append(os.path.expanduser(val))
+
+    for bin_name in (("llama-server.exe", "llama-server") if IS_WINDOWS else ("llama-server",)):
+        found = shutil.which(bin_name)
+        if found:
+            raw_candidates.append(found)
+
+    if IS_WINDOWS:
+        local_app = os.environ.get("LOCALAPPDATA") or ""
+        common = [
+            "~/llama.cpp/build/bin/Release/llama-server.exe",
+            "~/llama.cpp/build/bin/llama-server.exe",
+            "~/llama.cpp/llama-server.exe",
+            os.path.join(local_app, "llama.cpp", "llama-server.exe") if local_app else "",
+            "C:/llama.cpp/llama-server.exe",
+            "C:/Program Files/llama.cpp/llama-server.exe",
+            "./llama-server.exe",
+        ]
+    else:
+        common = [
+            "~/llama.cpp/build/bin/llama-server",
+            "~/llama.cpp/build/llama-server",
+            "~/llama.cpp/llama-server",
+            "~/bin/llama-server",
+            "~/.local/bin/llama-server",
+            "~/.llama/llama-server",
+            "/opt/homebrew/bin/llama-server",
+            "/usr/local/bin/llama-server",
+            "/usr/bin/llama-server",
+            "/opt/llama.cpp/build/bin/llama-server",
+            "./llama.cpp/build/bin/llama-server",
+            "./llama-server",
+        ]
+
+    for p in common:
+        if p:
+            raw_candidates.append(os.path.abspath(os.path.expanduser(p)))
+
+    results = []
+    seen = set()
+    for p in raw_candidates:
+        if not p or not os.path.isfile(p):
+            continue
+        if not IS_WINDOWS and not os.access(p, os.X_OK):
+            continue
+        real = os.path.realpath(p)
+        if real in seen:
+            continue
+        seen.add(real)
+        results.append(p)
+    return results
+
+
+def detect_llama_server_binary():
+    """Return the preferred detected llama-server binary path, or None."""
+    candidates = detect_llama_server_candidates()
+    return candidates[0] if candidates else None
+
+
+def prefill_binary_path(cfg):
+    """Prefill cfg['binaryPath'] if empty/placeholder and llama-server is detected."""
+    if not isinstance(cfg, dict):
+        return False
+    current = str(cfg.get("binaryPath") or "").strip()
+    if current not in _BINARY_PLACEHOLDERS:
+        return False
+    detected = detect_llama_server_binary()
+    if not detected:
+        return False
+    cfg["binaryPath"] = detected
+    print(f"[config] Auto-detected llama-server: {detected}")
+    return True
+
 
 _APP_NAME_RE = re.compile(r"^[a-zA-Z0-9._-]+$")
 
@@ -259,6 +648,8 @@ def load_config():
                     cfg = json.load(f)
                 if not isinstance(cfg, dict):
                     raise ValueError("config root must be a JSON object")
+                if prefill_binary_path(cfg):
+                    _save_config_unlocked(cfg)
                 print(f"[config] Loaded {len(cfg.get('models', {}))} models, mode={cfg.get('mode', 'single_port')}")
                 return cfg
             except Exception as e:
@@ -278,6 +669,7 @@ def load_config():
             try:
                 with open(CONFIG_TEMPLATE, "r", encoding="utf-8") as f:
                     template = json.load(f)
+                prefill_binary_path(template)
                 _save_config_unlocked(template)
                 print(f"[config] Loaded template with {len(template.get('models', {}))} models")
                 return template

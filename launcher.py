@@ -4,6 +4,7 @@ The server modules read ./config.json and write logs relative to the working dir
 installed copy runs from a data directory instead: $LLAMASHIFT_HOME, default ~/.llamashift.
 Checkout users keep using `python server.py` (or main.py) from the repo as before.
 """
+import json
 import os
 import shutil
 import sys
@@ -22,7 +23,18 @@ def prepare_data_dir(home: str | None = None) -> str:
     config_path = os.path.join(home, "config.json")
     template = os.path.join(PKG_DIR, "config.json.template")
     if not os.path.exists(config_path) and os.path.isfile(template):
-        shutil.copyfile(template, config_path)
+        try:
+            with open(template, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if PKG_DIR not in sys.path:
+                sys.path.insert(0, PKG_DIR)
+            import config as _cfg_mod
+            _cfg_mod.prefill_binary_path(data)
+            with open(config_path, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=4)
+                f.write("\n")
+        except Exception:
+            shutil.copyfile(template, config_path)
     return home
 
 
