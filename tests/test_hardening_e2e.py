@@ -89,7 +89,7 @@ def test_gpu_endpoint_works_and_respects_the_management_key(start_server):
     srv = start_server(models=MODELS, managementApiKey="s3cret")
     assert http("GET", f"{srv.base}/api/gpu")[0] == 401
     status, body, _ = http("GET", f"{srv.base}/api/gpu", headers={"Authorization": "Bearer s3cret"})
-    assert status == 200 and set(json.loads(body)) == {"nvidia", "amd"}
+    assert status == 200 and {"nvidia", "amd", "metal", "gpus"}.issubset(json.loads(body))
 
 
 def test_start_returns_warnings_and_active_matches_status(start_server):

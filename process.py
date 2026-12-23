@@ -712,6 +712,82 @@ def get_host_stats():
                 cpu_load = float(cpu_res.stdout.strip()) / 100.0
         except Exception:
             pass
+    elif IS_MACOS:
+        cpu_count = os.cpu_count() or 0
+        try:
+            load_avg_1m, load_avg_5m, load_avg_15m = os.getloadavg()
+            cpu_load = load_avg_1m
+        except Exception:
+            pass
+        try:
+            brand_res = subprocess.run(
+                ["sysctl", "-n", "machdep.cpu.brand_string"],
+                capture_output=True, text=True, timeout=3
+            )
+            if brand_res.returncode == 0 and brand_res.stdout.strip():
+                cpu_model = brand_res.stdout.strip()
+            else:
+                cpu_model = "Apple Silicon"
+        except Exception:
+            cpu_model = "Apple Silicon"
+        try:
+            mem_res = subprocess.run(
+                ["sysctl", "-n", "hw.memsize"],
+                capture_output=True, text=True, timeout=3
+            )
+            if mem_res.returncode == 0 and mem_res.stdout.strip():
+                mem_total = int(mem_res.stdout.strip()) // (1024 * 1024)
+        except Exception:
+            pass
+        try:
+            vm_res = subprocess.run(
+                ["vm_stat"], capture_output=True, text=True, timeout=3
+            )
+            if vm_res.returncode == 0 and vm_res.stdout:
+                page_size = 4096
+                m_ps = re.search(r"page size of\s+(\d+)\s+bytes", vm_res.stdout)
+                if m_ps:
+                    page_size = int(m_ps.group(1))
+                pages = {}
+                for line in vm_res.stdout.splitlines():
+                    if ":" in line:
+                        k, v = line.split(":", 1)
+                        v_clean = v.strip().rstrip(".")
+                        if v_clean.isdigit():
+                            pages[k.strip()] = int(v_clean)
+                used_pages = (
+                    pages.get("Pages active", 0)
+                    + pages.get("Pages wired down", 0)
+                    + pages.get("Pages occupied by compressor", 0)
+                )
+                cached_pages = (
+                    pages.get("Pages inactive", 0)
+                    + pages.get("Pages speculative", 0)
+                )
+                mem_used = (used_pages * page_size) // (1024 * 1024)
+                mem_cached = (cached_pages * page_size) // (1024 * 1024)
+                if mem_total > 0:
+                    mem_pct = min(100.0, (mem_used / mem_total) * 100)
+        except Exception:
+            pass
+        try:
+            swap_res = subprocess.run(
+                ["sysctl", "-n", "vm.swapusage"],
+                capture_output=True, text=True, timeout=3
+            )
+            if swap_res.returncode == 0 and swap_res.stdout:
+                m_swap = re.search(r"used\s*=\s*([\d\.]+)\s*([KMG])", swap_res.stdout)
+                if m_swap:
+                    val = float(m_swap.group(1))
+                    unit = m_swap.group(2)
+                    if unit == "G":
+                        swap_used = int(val * 1024)
+                    elif unit == "K":
+                        swap_used = int(val / 1024)
+                    else:
+                        swap_used = int(val)
+        except Exception:
+            pass
     else:
         # Docker fallback
         try:
@@ -760,9 +836,10 @@ def get_host_stats():
 _nvml_lib = None
 _nvml_initialized = False
 _nvml_lock = threading.Lock()
+_cached_metal_gpu = None
 
 
-def _get_nvidia_power_fallback():
+def _get_nvidia_power_fallback(gpu_index=0):
     """Fallback power reader for NVIDIA GPUs when power.draw reports N/A (e.g. RTX 40-series)."""
     global _nvml_lib, _nvml_initialized
     try:
@@ -787,7 +864,7 @@ def _get_nvidia_power_fallback():
                     _nvml_initialized = True
         if _nvml_lib and _nvml_initialized:
             dev = ctypes.c_void_p()
-            if _nvml_lib.nvmlDeviceGetHandleByIndex(0, ctypes.byref(dev)) == 0:
+            if _nvml_lib.nvmlDeviceGetHandleByIndex(int(gpu_index), ctypes.byref(dev)) == 0:
                 p_mw = ctypes.c_uint()
                 if _nvml_lib.nvmlDeviceGetPowerUsage(dev, ctypes.byref(p_mw)) == 0 and p_mw.value > 0:
                     return round(p_mw.value / 1000.0, 1)
@@ -1041,40 +1118,109 @@ def _rocminfo_detect_devices():
         return []
 
 
-def get_gpu_telemetry():
-    """Gathers real-time GPU statistics for NVIDIA and AMD."""
-    nvidia_data = None
-    amd_data = None
+def _macos_metal_detect():
+    """Detect Apple Silicon / Metal GPU info via system_profiler (cached)."""
+    global _cached_metal_gpu
+    if _cached_metal_gpu is not None:
+        return _cached_metal_gpu
+    try:
+        res = subprocess.run(
+            ["system_profiler", "SPDisplaysDataType", "-json"],
+            capture_output=True, text=True, timeout=5
+        )
+        if res.returncode != 0 or not res.stdout.strip():
+            return None
+        data = json.loads(res.stdout)
+        displays = data.get("SPDisplaysDataType", []) if isinstance(data, dict) else []
+        if not displays:
+            return None
+        chip = displays[0].get("sppci_model") or displays[0].get("_name") or "Apple Metal GPU"
+        mem_total_mb = 0.0
+        try:
+            mem_res = subprocess.run(
+                ["sysctl", "-n", "hw.memsize"],
+                capture_output=True, text=True, timeout=3
+            )
+            if mem_res.returncode == 0 and mem_res.stdout.strip():
+                mem_total_mb = float(int(mem_res.stdout.strip()) / (1024 * 1024))
+        except Exception:
+            pass
+        _cached_metal_gpu = {
+            "id": "metal-0",
+            "index": 0,
+            "brand": "metal",
+            "name": chip,
+            "temp": 0.0,
+            "util": 0.0,
+            "mem_used": 0.0,
+            "mem_total": round(mem_total_mb, 1),
+            "power": 0.0,
+        }
+        return _cached_metal_gpu
+    except Exception:
+        return None
 
-    # 1. NVIDIA Telemetry
+
+def get_gpu_telemetry():
+    """Gathers real-time GPU statistics for NVIDIA, AMD, and Apple Metal.
+
+    Returns backwards-compatible top-level 'nvidia' and 'amd' primary entries
+    alongside 'metal' and the full 'gpus' list for multi-GPU rigs.
+    """
+    nvidia_list = []
+    amd_list = []
+    metal_list = []
+
+    # 1. NVIDIA Telemetry (all detected GPUs)
     try:
         res = subprocess.run([
             "nvidia-smi",
-            "--query-gpu=name,temperature.gpu,utilization.gpu,memory.used,memory.total,power.draw",
+            "--query-gpu=index,name,temperature.gpu,utilization.gpu,memory.used,memory.total,power.draw",
             "--format=csv,noheader,nounits"
         ], capture_output=True, text=True, timeout=10)
         if res.returncode == 0 and res.stdout.strip():
-            parts = [p.strip() for p in res.stdout.splitlines()[0].split(",")]
-            if len(parts) >= 5:
-                power_val = 0.0
+            for line_num, line in enumerate(res.stdout.splitlines()):
+                line = line.strip()
+                if not line:
+                    continue
+                parts = [p.strip() for p in line.split(",")]
                 if len(parts) >= 6:
-                    power_str = parts[5]
-                    if not power_str.startswith("[") and "N/A" not in power_str:
-                        try:
-                            power_val = float(power_str)
-                        except ValueError:
-                            pass
-                if power_val <= 0.0:
-                    power_val = _get_nvidia_power_fallback()
+                    try:
+                        gpu_idx = int(parts[0])
+                    except ValueError:
+                        gpu_idx = line_num
+                    name = parts[1]
+                    temp_s, util_s, mem_u_s, mem_t_s = parts[2], parts[3], parts[4], parts[5]
+                    power_str = parts[6] if len(parts) >= 7 else ""
+                elif len(parts) >= 5:
+                    # Fallback if a mock/older output omits index column
+                    gpu_idx = line_num
+                    name = parts[0]
+                    temp_s, util_s, mem_u_s, mem_t_s = parts[1], parts[2], parts[3], parts[4]
+                    power_str = parts[5] if len(parts) >= 6 else ""
+                else:
+                    continue
 
-                nvidia_data = {
-                    "name": parts[0],
-                    "temp": _safe_nvidia_float(parts[1]),
-                    "util": _safe_nvidia_float(parts[2]),
-                    "mem_used": _safe_nvidia_float(parts[3]),
-                    "mem_total": _safe_nvidia_float(parts[4]),
-                    "power": power_val
-                }
+                power_val = 0.0
+                if power_str and not power_str.startswith("[") and "N/A" not in power_str:
+                    try:
+                        power_val = float(power_str)
+                    except ValueError:
+                        pass
+                if power_val <= 0.0:
+                    power_val = _get_nvidia_power_fallback(gpu_idx)
+
+                nvidia_list.append({
+                    "id": f"nvidia-{gpu_idx}",
+                    "index": gpu_idx,
+                    "brand": "nvidia",
+                    "name": name,
+                    "temp": _safe_nvidia_float(temp_s),
+                    "util": _safe_nvidia_float(util_s),
+                    "mem_used": _safe_nvidia_float(mem_u_s),
+                    "mem_total": _safe_nvidia_float(mem_t_s),
+                    "power": power_val,
+                })
     except FileNotFoundError:
         print("[gpu] nvidia-smi not found (NVIDIA GPU may not be available)")
     except subprocess.TimeoutExpired:
@@ -1082,14 +1228,20 @@ def get_gpu_telemetry():
     except Exception as e:
         print(f"[gpu] Error querying NVIDIA GPU: {e}")
 
-    # 2. AMD Telemetry
+    # 2. Apple Metal Telemetry (macOS)
+    if IS_MACOS:
+        metal_info = _macos_metal_detect()
+        if metal_info:
+            metal_list.append(dict(metal_info))
+
+    # 3. AMD Telemetry
     if IS_WINDOWS:
         try:
             ps_cmd = (
                 "Get-CimInstance Win32_VideoController | "
                 "Where-Object { $_.Name -match 'AMD|RADEON|Radeon|Graphics' -and "
                 "$_.Name -notmatch 'NVIDIA|Intel' } | "
-                "Select-Object -First 1 -Property Name, AdapterRAM | "
+                "Select-Object Name, AdapterRAM | "
                 "ConvertTo-Json -Compress"
             )
             res = subprocess.run(
@@ -1098,21 +1250,27 @@ def get_gpu_telemetry():
             )
             if res.returncode == 0 and res.stdout.strip():
                 gpu_info = json.loads(res.stdout.strip())
-                if gpu_info:
-                    gpu_name = gpu_info.get("Name", "AMD Radeon GPU")
-                    adapter_ram = gpu_info.get("AdapterRAM", 0)
-                    amd_data = {
+                items = gpu_info if isinstance(gpu_info, list) else ([gpu_info] if isinstance(gpu_info, dict) else [])
+                for idx, item in enumerate(items):
+                    if not isinstance(item, dict):
+                        continue
+                    gpu_name = item.get("Name", "AMD Radeon GPU")
+                    adapter_ram = item.get("AdapterRAM", 0)
+                    amd_list.append({
+                        "id": f"amd-{idx}",
+                        "index": idx,
+                        "brand": "amd",
                         "name": gpu_name,
                         "temp": 0.0,
                         "util": 0.0,
                         "mem_used": 0.0,
                         "mem_total": adapter_ram / (1024 * 1024) if adapter_ram else 0.0,
                         "power": 0.0,
-                    }
+                    })
                     print(f"[gpu] Windows AMD GPU detected: {gpu_name}")
         except (FileNotFoundError, subprocess.TimeoutExpired, json.JSONDecodeError) as e:
             print(f"[gpu] Windows AMD GPU query failed: {e}")
-    else:
+    elif not IS_MACOS:
         # Linux AMD detection (supports amd-smi on ROCm 6+/10+, legacy rocm-smi, and rocminfo)
         def _amd_smi_detect():
             try:
@@ -1120,29 +1278,15 @@ def get_gpu_telemetry():
                     "amd-smi", "metric", "--json"
                 ], capture_output=True, text=True, timeout=5)
                 if res.returncode != 0 or not res.stdout.strip():
-                    return None
+                    return []
                 raw = json.loads(res.stdout.strip())
                 gpus = raw.get("gpu_data", []) if isinstance(raw, dict) else (raw if isinstance(raw, list) else [])
                 if not gpus:
-                    return None
-                card = gpus[0]
-                gpu_idx = card.get("gpu", 0)
+                    return []
 
-                temp_obj = card.get("temperature", {})
-                temp_raw = _first_valid_amdsmi(temp_obj, "edge", "hotspot", "mem")
-
-                usage_obj = card.get("usage", {})
-                util_raw = _first_valid_amdsmi(usage_obj, "gfx_activity", "average_gfx_activity")
-
-                power_obj = card.get("power", {})
-                power_raw = _first_valid_amdsmi(power_obj, "socket_power", "average_socket_power")
-
-                mem_obj = card.get("mem_usage", {})
-                vram_used_raw = _first_valid_amdsmi(mem_obj, "used_vram", "used_visible_vram")
-                vram_total_raw = _first_valid_amdsmi(mem_obj, "total_vram", "total_visible_vram")
-
-                gpu_name = _cached_amd_gpu_names.get(gpu_idx)
-                if not gpu_name:
+                # Populate missing GPU names once
+                missing_name = any(card.get("gpu", i) not in _cached_amd_gpu_names for i, card in enumerate(gpus))
+                if missing_name:
                     try:
                         name_res = subprocess.run([
                             "amd-smi", "static", "--json"
@@ -1158,32 +1302,56 @@ def get_gpu_telemetry():
                                 )
                                 if sc_name:
                                     _cached_amd_gpu_names[sc_idx] = sc_name
-                            gpu_name = _cached_amd_gpu_names.get(gpu_idx)
                     except Exception:
                         pass
 
-                if not gpu_name:
-                    roc_devs = _rocminfo_detect_devices()
-                    if roc_devs and len(roc_devs) > gpu_idx:
-                        gpu_name = roc_devs[gpu_idx]["name"]
-                        _cached_amd_gpu_names[gpu_idx] = gpu_name
+                roc_devs_cache = None
+                results = []
+                for pos, card in enumerate(gpus):
+                    gpu_idx = card.get("gpu", pos)
 
-                if not gpu_name:
-                    gpu_name = "AMD Radeon GPU"
+                    temp_obj = card.get("temperature", {})
+                    temp_raw = _first_valid_amdsmi(temp_obj, "edge", "hotspot", "mem")
 
-                return {
-                    "name": gpu_name,
-                    "temp": _parse_amdsmi_val(temp_raw),
-                    "util": _parse_amdsmi_val(util_raw),
-                    "mem_used": _parse_amdsmi_val(vram_used_raw),
-                    "mem_total": _parse_amdsmi_val(vram_total_raw),
-                    "power": _parse_amdsmi_val(power_raw)
-                }
+                    usage_obj = card.get("usage", {})
+                    util_raw = _first_valid_amdsmi(usage_obj, "gfx_activity", "average_gfx_activity")
+
+                    power_obj = card.get("power", {})
+                    power_raw = _first_valid_amdsmi(power_obj, "socket_power", "average_socket_power")
+
+                    mem_obj = card.get("mem_usage", {})
+                    vram_used_raw = _first_valid_amdsmi(mem_obj, "used_vram", "used_visible_vram")
+                    vram_total_raw = _first_valid_amdsmi(mem_obj, "total_vram", "total_visible_vram")
+
+                    gpu_name = _cached_amd_gpu_names.get(gpu_idx)
+                    if not gpu_name:
+                        if roc_devs_cache is None:
+                            roc_devs_cache = _rocminfo_detect_devices()
+                        if roc_devs_cache and len(roc_devs_cache) > gpu_idx:
+                            gpu_name = roc_devs_cache[gpu_idx]["name"]
+                            _cached_amd_gpu_names[gpu_idx] = gpu_name
+
+                    if not gpu_name:
+                        gpu_name = f"AMD Radeon GPU {gpu_idx}"
+
+                    results.append({
+                        "id": f"amd-{gpu_idx}",
+                        "index": gpu_idx,
+                        "brand": "amd",
+                        "name": gpu_name,
+                        "temp": _parse_amdsmi_val(temp_raw),
+                        "util": _parse_amdsmi_val(util_raw),
+                        "mem_used": _parse_amdsmi_val(vram_used_raw),
+                        "mem_total": _parse_amdsmi_val(vram_total_raw),
+                        "power": _parse_amdsmi_val(power_raw),
+                    })
+                results.sort(key=lambda g: g.get("mem_total", 0.0), reverse=True)
+                return results
             except (FileNotFoundError, subprocess.TimeoutExpired, json.JSONDecodeError):
-                return None
+                return []
             except Exception as e:
                 print(f"[gpu] amd-smi error: {e}")
-                return None
+                return []
 
         def _rocm_smi_detect():
             try:
@@ -1196,24 +1364,10 @@ def get_gpu_telemetry():
                     "--json"
                 ], capture_output=True, text=True, timeout=10)
                 if res.returncode != 0 or not res.stdout.strip():
-                    return None
+                    return []
                 raw = _parse_rocm_json(res.stdout)
                 if not isinstance(raw, dict) or not raw:
-                    return None
-                # Prefer discrete GPU (largest total VRAM) rather than hardcoding card0
-                card_key = "card0" if "card0" in raw else next(iter(raw.keys()))
-                best_vram = -1
-                for ck, cv in raw.items():
-                    if not isinstance(cv, dict):
-                        continue
-                    try:
-                        vt = int(str(cv.get("VRAM Total Memory (B)") or cv.get("VRAM Total (B)") or 0).strip())
-                    except (ValueError, TypeError):
-                        vt = 0
-                    if vt > best_vram:
-                        best_vram = vt
-                        card_key = ck
-                card = raw.get(card_key, {})
+                    return []
 
                 def safe_float(val, default=0.0):
                     try:
@@ -1234,67 +1388,84 @@ def get_gpu_telemetry():
                             return v
                     return None
 
-                temp_raw = get_field(card, "Temperature (Sensor edge) (C)", "Temperature (Tedge) (C)", "Temperature")
-                util_raw = get_field(card, "GPU use (%)", "GPU Utilization (%)", "Average GPU Activity (%)", "Activity (%)")
-                vram_used_raw = get_field(card, "VRAM Total Used Memory (B)", "VRAM Used (B)", "VRAM Total Used Memory")
-                vram_total_raw = get_field(card, "VRAM Total Memory (B)", "VRAM Total (B)", "VRAM Total Memory")
-                power_raw = get_field(card, "Average Graphics Package Power (W)", "Package Power (W)", "Average Package Power")
-
-                gpu_name = "AMD Radeon GPU"
+                name_raw = {}
                 try:
                     name_res = subprocess.run([
                         "rocm-smi", "--showproductname", "--json"
                     ], capture_output=True, text=True, timeout=5)
                     if name_res.returncode == 0 and name_res.stdout.strip():
-                        name_raw = _parse_rocm_json(name_res.stdout)
-                        if isinstance(name_raw, dict):
-                            name_card = name_raw.get(card_key) or name_raw.get("card0", {})
-                            gpu_name = name_card.get("Card Series", "AMD Radeon GPU")
+                        parsed_names = _parse_rocm_json(name_res.stdout)
+                        if isinstance(parsed_names, dict):
+                            name_raw = parsed_names
                 except (FileNotFoundError, subprocess.TimeoutExpired, json.JSONDecodeError):
                     pass
 
-                return {
-                    "name": gpu_name,
-                    "temp": safe_float(temp_raw),
-                    "util": safe_float(util_raw),
-                    "mem_used": safe_int(vram_used_raw) / (1024 * 1024),
-                    "mem_total": safe_int(vram_total_raw) / (1024 * 1024),
-                    "power": safe_float(power_raw)
-                }
-            except FileNotFoundError:
-                return None
-            except subprocess.TimeoutExpired:
-                return None
+                results = []
+                for pos, (card_key, card) in enumerate(sorted(raw.items())):
+                    if not isinstance(card, dict):
+                        continue
+                    m_idx = re.search(r"(\d+)$", str(card_key))
+                    gpu_idx = int(m_idx.group(1)) if m_idx else pos
+                    temp_raw = get_field(card, "Temperature (Sensor edge) (C)", "Temperature (Tedge) (C)", "Temperature")
+                    util_raw = get_field(card, "GPU use (%)", "GPU Utilization (%)", "Average GPU Activity (%)", "Activity (%)")
+                    vram_used_raw = get_field(card, "VRAM Total Used Memory (B)", "VRAM Used (B)", "VRAM Total Used Memory")
+                    vram_total_raw = get_field(card, "VRAM Total Memory (B)", "VRAM Total (B)", "VRAM Total Memory")
+                    power_raw = get_field(card, "Average Graphics Package Power (W)", "Package Power (W)", "Average Package Power")
+                    name_card = name_raw.get(card_key) or name_raw.get("card0", {})
+                    gpu_name = name_card.get("Card Series", "AMD Radeon GPU") if isinstance(name_card, dict) else "AMD Radeon GPU"
+                    results.append({
+                        "id": f"amd-{gpu_idx}",
+                        "index": gpu_idx,
+                        "brand": "amd",
+                        "name": gpu_name,
+                        "temp": safe_float(temp_raw),
+                        "util": safe_float(util_raw),
+                        "mem_used": safe_int(vram_used_raw) / (1024 * 1024),
+                        "mem_total": safe_int(vram_total_raw) / (1024 * 1024),
+                        "power": safe_float(power_raw),
+                    })
+                results.sort(key=lambda g: g.get("mem_total", 0.0), reverse=True)
+                return results
+            except (FileNotFoundError, subprocess.TimeoutExpired):
+                return []
             except Exception as e:
                 print(f"[gpu] rocm-smi error: {e}")
-                return None
+                return []
 
         def _rocminfo_telemetry_detect():
             try:
                 devs = _rocminfo_detect_devices()
                 if not devs:
-                    return None
-                primary = devs[0]
-                return {
-                    "name": primary.get("name", "AMD Radeon GPU"),
-                    "temp": 0.0,
-                    "util": 0.0,
-                    "mem_used": 0.0,
-                    "mem_total": float(primary.get("vram", 0.0)),
-                    "power": 0.0
-                }
+                    return []
+                results = []
+                for idx, d in enumerate(devs):
+                    results.append({
+                        "id": d.get("id", f"amd-{idx}"),
+                        "index": idx,
+                        "brand": "amd",
+                        "name": d.get("name", "AMD Radeon GPU"),
+                        "temp": 0.0,
+                        "util": 0.0,
+                        "mem_used": 0.0,
+                        "mem_total": float(d.get("vram", 0.0)),
+                        "power": 0.0,
+                    })
+                results.sort(key=lambda g: g.get("mem_total", 0.0), reverse=True)
+                return results
             except Exception:
-                return None
+                return []
 
-        amd_data = _amd_smi_detect()
-        if amd_data is None:
-            amd_data = _rocm_smi_detect()
-        if amd_data is None:
-            amd_data = _rocminfo_telemetry_detect()
+        amd_list = _amd_smi_detect()
+        if not amd_list:
+            amd_list = _rocm_smi_detect()
+        if not amd_list:
+            amd_list = _rocminfo_telemetry_detect()
 
     return {
-        "nvidia": nvidia_data,
-        "amd": amd_data
+        "nvidia": nvidia_list[0] if nvidia_list else None,
+        "amd": amd_list[0] if amd_list else None,
+        "metal": metal_list[0] if metal_list else None,
+        "gpus": nvidia_list + amd_list + metal_list,
     }
 
 
@@ -1442,6 +1613,17 @@ def get_available_devices():
         except Exception:
             pass
     
+    # Check for Apple Metal GPU (macOS)
+    if IS_MACOS:
+        metal_info = _macos_metal_detect()
+        if metal_info:
+            devices.append({
+                "id": metal_info["id"],
+                "name": metal_info["name"],
+                "type": "metal",
+                "vram": metal_info["mem_total"],
+            })
+
     return devices
 
 

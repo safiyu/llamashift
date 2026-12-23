@@ -4,11 +4,17 @@
 
 /* Nexus Container (main content wrapper) */
 .nexus-container {
-    padding: 0.8rem;
-    max-width: 1600px;
+    padding: 0.65rem 0.8rem;
+    max-width: none;
+    width: 100%;
     margin: 0 auto;
     position: relative;
     z-index: 1;
+    flex: 1 1 0%;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
 }
 
 /* Legacy alias for backwards compatibility */
@@ -25,7 +31,7 @@
     display: grid;
     grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
     gap: 0.8rem;
-    margin-bottom: 1rem;
+    margin-bottom: 0;
 }
 
 /* Telemetry Tile */
@@ -70,6 +76,10 @@
     background: linear-gradient(90deg, transparent, var(--amd-neon), transparent);
 }
 
+.telemetry-tile.metal-tile:before {
+    background: linear-gradient(90deg, transparent, #e2e8f0, transparent);
+}
+
 .telemetry-tile:hover {
     border-color: var(--glass-border-glow);
     transform: translateY(-2px);
@@ -89,6 +99,10 @@
 
 .amd-tile:hover {
     box-shadow: 0 8px 32px rgba(0, 243, 255, 0.1), 0 0 1px var(--amd-neon);
+}
+
+.metal-tile:hover {
+    box-shadow: 0 8px 32px rgba(226, 232, 240, 0.12), 0 0 1px #e2e8f0;
 }
 
 /* Tile Header */
@@ -139,6 +153,12 @@
     border: 1px solid rgba(0, 243, 255, 0.2);
 }
 
+.metal-tile .tile-icon {
+    background: rgba(226, 232, 240, 0.08);
+    color: #e2e8f0;
+    border: 1px solid rgba(226, 232, 240, 0.2);
+}
+
 .tile-title {
     font-size: 0.75rem;
     font-weight: 700;
@@ -150,6 +170,7 @@
 .ram-tile .tile-title { color: var(--ram-neon); }
 .nvidia-tile .tile-title { color: var(--nvidia-neon); }
 .amd-tile .tile-title { color: var(--amd-neon); }
+.metal-tile .tile-title { color: #e2e8f0; }
 
 .tile-badge {
     font-size: 0.6rem;
@@ -291,6 +312,25 @@
 .amd-tile .gauge-ring-progress {
     --gauge-color: var(--amd-neon);
     --gauge-glow: var(--amd-glow);
+}
+
+/* Apple Metal Gauge */
+.metal-tile .gauge-ring {
+    border-color: rgba(226, 232, 240, 0.18);
+}
+
+.metal-tile .gauge-value {
+    color: #e2e8f0;
+    text-shadow: 0 0 16px rgba(226, 232, 240, 0.22);
+}
+
+.metal-tile .gauge-unit {
+    color: rgba(226, 232, 240, 0.65);
+}
+
+.metal-tile .gauge-ring-progress {
+    --gauge-color: #e2e8f0;
+    --gauge-glow: rgba(226, 232, 240, 0.25);
 }
 
 /* Gauge Center Content */
@@ -518,7 +558,8 @@
 
 /* System Telemetry Section */
 .system-telemetry-section {
-    margin-bottom: 2rem;
+    flex-shrink: 0;
+    margin-bottom: 0.65rem;
 }
 
 /* Nexus Header Actions Area */
@@ -547,6 +588,12 @@
     background: rgba(255, 255, 255, 0.06);
     color: var(--text-primary);
     border-color: var(--glass-border-glow);
+}
+
+.header-actions .btn.active {
+    color: var(--amd-neon);
+    border-color: rgba(0, 243, 255, 0.35);
+    background: rgba(0, 243, 255, 0.08);
 }
 
 .header-actions .btn-glow {
@@ -665,6 +712,10 @@
 
 .switchboard-section {
     margin-top: 1rem;
+}
+
+.dual-workspace .switchboard-section {
+    margin-top: 0;
 }
 
 .switchboard-header {

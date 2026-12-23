@@ -14,10 +14,19 @@ const DEFAULT_PARAMS = {
 let appState = {
     models: [],
     host: {},
-    gpus: { nvidia: null, amd: null },
+    gpus: { nvidia: null, amd: null, metal: null, gpus: [] },
+    dataDir: '~/models',
+    binaryPath: '',
+    availableDevices: [],
     activeLogModel: null,
+    logModelUserPinned: false,
     logPollIntervalId: null,
     consoleFirstLoad: true,
+    rawLogText: '',
+    logFilter: '',
+    consoleAutoScroll: true,
+    consoleWrap: true,
+    consoleCollapsed: false,
     chatModelId: null,
     chatHistory: [],
     chatAbortController: null,
@@ -166,6 +175,8 @@ document.addEventListener('DOMContentLoaded', () => {
     initModelRemoval();
     initModelsToolbar(); // Search + filter chips for the switchboard
     updateWsStatusPill('connecting');
+    fetchAppVersion();
+    populateDeviceSelectors();
     fetchSystemState(true).finally(() => {
         connectTelemetryWS();
     });
@@ -231,6 +242,7 @@ function initUI() {
     if (btnAddModel) {
         btnAddModel.addEventListener('click', () => {
             populateAvailableFilesList();
+            populateDeviceSelectors();
             openModal('new-model-overlay');
         });
     }
@@ -257,9 +269,8 @@ function initUI() {
         });
     }
 
-    // Console controls
-    document.getElementById('btn-close-console').addEventListener('click', closeConsole);
-    initConsoleResize();
+    // Console / Dual-panel controls
+    initDualPanelLogs();
 
     // New model overlay buttons
     const btnCreateModel = document.getElementById('btn-create-model');
@@ -675,7 +686,7 @@ async function handleCreateModel() {
         nParallel: nParallelInput ? parseIntOrDefault(nParallelInput.value, 1) : 1,
         nGpuLayers: nGpuLayersInput ? parseIntOrDefault(nGpuLayersInput.value, 99) : 99,
         batchSize: batchSizeInput ? parseIntOrDefault(batchSizeInput.value, 2048) : 2048,
-        devices: deviceSelect ? Array.from(deviceSelect.selectedOptions).map(o => o.value) : ['ROCm0']
+        devices: deviceSelect ? Array.from(deviceSelect.selectedOptions).map(o => o.value) : ['CPU0']
     };
 
     if (binaryPathInput && binaryPathInput.value.trim()) {
@@ -919,10 +930,21 @@ async function openModelEditConfig(modelId) {
     const dedInput = document.getElementById('config-dedicated');
     if (dedInput) dedInput.checked = !!model.dedicated;
 
-    // Set device selections (always reset previous selections)
+    // Set device selections (ensure any custom saved device has an option)
     const deviceSelect = document.getElementById('config-device');
     if (deviceSelect) {
-        const selectedSet = new Set(Array.isArray(model.devices) ? model.devices : []);
+        const savedDevices = Array.isArray(model.devices) ? model.devices : [];
+        const existingValues = new Set(Array.from(deviceSelect.options).map(o => o.value));
+        savedDevices.forEach(dev => {
+            if (dev && !existingValues.has(dev)) {
+                const opt = document.createElement('option');
+                opt.value = dev;
+                opt.textContent = `${dev} (Custom)`;
+                deviceSelect.appendChild(opt);
+                existingValues.add(dev);
+            }
+        });
+        const selectedSet = new Set(savedDevices);
         const options = deviceSelect.options;
         for (let i = 0; i < options.length; i++) {
             options[i].selected = selectedSet.has(options[i].value);
@@ -1292,6 +1314,7 @@ function applySystemSnapshot({ models, host, gpus, mode }, forceRender = false) 
     }
     renderDashboard(forceRender);
     updateChatModelDropdown();
+    syncLogModelDropdown();
     appState.isInitialized = true;
 }
 
@@ -1318,6 +1341,8 @@ async function fetchSystemState(forceRender = false) {
                 const configData = await configRes.json();
                 serverMode = configData.mode || serverMode;
                 if (configData.wsPort) appState.wsPort = configData.wsPort;
+                if (configData.dataDir) appState.dataDir = configData.dataDir;
+                if (configData.binaryPath) appState.binaryPath = configData.binaryPath;
             }
         } catch (e) { /* keep existing */ }
 
@@ -1484,10 +1509,106 @@ function updateRamTile(host) {
 }
 
 /**
+ * Fetch running version from /api/version and update footer.
+ */
+async function fetchAppVersion() {
+    try {
+        const res = await fetch('/api/version', { cache: 'no-store' });
+        if (!res.ok) return;
+        const data = await res.json();
+        const el = document.getElementById('app-version');
+        if (el && data && data.version) {
+            el.textContent = `v${data.version}`;
+        }
+    } catch (e) {
+        // non-fatal
+    }
+}
+
+/**
+ * Populate model device selectors dynamically from /api/devices while preserving fallbacks.
+ */
+async function populateDeviceSelectors() {
+    try {
+        const res = await apiFetch('/api/devices');
+        if (!res.ok) return;
+        const detected = await res.json();
+        if (!Array.isArray(detected)) return;
+        appState.availableDevices = detected;
+
+        const mapped = [];
+        detected.forEach(dev => {
+            if (!dev || !dev.id) return;
+            const rawId = String(dev.id);
+            const parts = rawId.split('-');
+            const idx = parts.length > 1 ? parts[parts.length - 1] : '0';
+            let code = null;
+            if (dev.type === 'nvidia') code = `CUDA${idx}`;
+            else if (dev.type === 'amd') code = `ROCm${idx}`;
+            else if (dev.type === 'metal') code = `Metal${idx}`;
+            if (!code) return;
+            const vramGb = dev.vram > 0 ? ` (${(dev.vram / 1024).toFixed(0)} GB)` : '';
+            mapped.push({ value: code, label: `${code} — ${dev.name || code}${vramGb}` });
+        });
+
+        const fallbackOptions = [
+            { value: 'CPU0', label: 'CPU0 (CPU)' },
+            { value: 'CUDA0', label: 'CUDA0 (NVIDIA GPU 0)' },
+            { value: 'CUDA1', label: 'CUDA1 (NVIDIA GPU 1)' },
+            { value: 'ROCm0', label: 'ROCm0 (AMD GPU 0)' },
+            { value: 'ROCm1', label: 'ROCm1 (AMD GPU 1)' },
+            { value: 'Vulkan0', label: 'Vulkan0 (Vulkan GPU 0)' },
+            { value: 'Vulkan1', label: 'Vulkan1 (Vulkan GPU 1)' },
+            { value: 'Metal0', label: 'Metal0 (Apple Metal)' },
+        ];
+
+        const updateSelect = (selectId, { defaultToDetected = false } = {}) => {
+            const select = document.getElementById(selectId);
+            if (!select) return;
+            const prevSelected = new Set(Array.from(select.selectedOptions).map(o => o.value));
+            const seen = new Set();
+            const entries = [];
+
+            const addEntry = (value, label) => {
+                if (!value || seen.has(value)) return;
+                seen.add(value);
+                entries.push({ value, label });
+            };
+
+            addEntry('CPU0', 'CPU0 (CPU)');
+            mapped.forEach(m => addEntry(m.value, m.label));
+            fallbackOptions.forEach(f => addEntry(f.value, f.label));
+            prevSelected.forEach(val => addEntry(val, `${val} (Custom)`));
+
+            select.innerHTML = '';
+            entries.forEach(entry => {
+                const opt = document.createElement('option');
+                opt.value = entry.value;
+                opt.textContent = entry.label;
+                if (prevSelected.has(entry.value)) opt.selected = true;
+                select.appendChild(opt);
+            });
+
+            if (defaultToDetected && (prevSelected.size === 0 || (prevSelected.size === 1 && prevSelected.has('CPU0')))) {
+                if (mapped.length > 0) {
+                    Array.from(select.options).forEach(opt => {
+                        opt.selected = opt.value === mapped[0].value;
+                    });
+                }
+            }
+        };
+
+        updateSelect('config-device', { defaultToDetected: false });
+        updateSelect('new-model-device', { defaultToDetected: true });
+    } catch (e) {
+        // non-fatal; keep static fallback options
+    }
+}
+
+/**
  * Render GPU tiles dynamically based on what /api/gpu returns.
- * Server returns { nvidia: data|null, amd: data|null } where each has:
- *   { name, temp, util, mem_used, mem_total, power }
- * Only renders tiles for detected GPUs (up to 3 for consumers).
+ * Supports multi-GPU arrays (gpus.gpus) as well as legacy { nvidia, amd, metal } keys.
+ * Renders up to 4 GPU tiles.
  */
 let _gpuTileKeys = []; // track which gpu tiles exist for incremental update
 
@@ -1497,25 +1618,29 @@ function renderGpuTiles(gpus) {
     const grid = document.getElementById('telemetry-grid');
     if (!grid) return;
 
-    // Build list of detected GPUs: { key, brand, data }
     const detected = [];
-    if (gpus.nvidia) detected.push({ key: 'nvidia', brand: 'nvidia', data: gpus.nvidia });
-    if (gpus.amd) detected.push({ key: 'amd', brand: 'amd', data: gpus.amd });
+    if (Array.isArray(gpus.gpus) && gpus.gpus.length > 0) {
+        gpus.gpus.forEach((entry, idx) => {
+            if (!entry || typeof entry !== 'object') return;
+            const brand = entry.brand || (String(entry.id || '').startsWith('amd') ? 'amd' : (String(entry.id || '').startsWith('metal') ? 'metal' : 'nvidia'));
+            const key = entry.id || `${brand}-${idx}`;
+            detected.push({ key, brand, index: entry.index ?? idx, data: entry });
+        });
+    } else {
+        if (gpus.nvidia) detected.push({ key: 'nvidia', brand: 'nvidia', index: 0, data: gpus.nvidia });
+        if (gpus.amd) detected.push({ key: 'amd', brand: 'amd', index: 0, data: gpus.amd });
+        if (gpus.metal) detected.push({ key: 'metal', brand: 'metal', index: 0, data: gpus.metal });
+    }
 
-    // Cap at 3 GPUs for consumer setups
-    const gpusToShow = detected.slice(0, 3);
+    const gpusToShow = detected.slice(0, 4);
     const currentKeys = gpusToShow.map(g => g.key);
 
     // Remove tiles for GPUs no longer detected
     const existingTileIds = Array.from(grid.querySelectorAll('.gpu-tile')).map(el => el.id);
     for (const tileId of existingTileIds) {
         const tileKey = tileId.replace('tile-gpu-', '');
-        if (!_gpuTileKeys.includes(tileKey) || !currentKeys.includes(tileKey)) {
-            if (!_gpuTileKeys.includes(tileKey)) {
-                // never tracked, shouldn't happen
-            } else if (!currentKeys.includes(tileKey)) {
-                document.getElementById(tileId)?.remove();
-            }
+        if (!currentKeys.includes(tileKey)) {
+            document.getElementById(tileId)?.remove();
         }
     }
 
@@ -1526,29 +1651,38 @@ function renderGpuTiles(gpus) {
             tile = document.createElement('div');
             tile.id = `tile-gpu-${gpu.key}`;
             tile.className = `telemetry-tile ${gpu.brand}-tile gpu-tile`;
-            _gpuTileKeys.push(gpu.key);
             grid.appendChild(tile);
         }
-        updateSingleGpuTile(tile, gpu);
+        updateSingleGpuTile(tile, gpu, gpusToShow);
     }
 
     _gpuTileKeys = currentKeys;
 }
 
-function updateSingleGpuTile(tile, gpu) {
-    const { brand, data } = gpu;
+function updateSingleGpuTile(tile, gpu, allGpus = []) {
+    const { brand, data, index = 0 } = gpu;
     const isNvidia = brand === 'nvidia';
+    const isMetal = brand === 'metal';
+    const sameBrandCount = allGpus.filter(g => g.brand === brand).length;
 
-    // Find running model on this GPU
+    // Find running model on this GPU (match device index when multiple same-brand GPUs exist)
     const runningModel = appState.models.find(m => {
         if (m.status !== 'running') return false;
+        const devs = Array.isArray(m.devices) ? m.devices.map(d => String(d).toUpperCase()) : [];
         const gpuUpper = (m.gpu || '').toUpperCase();
-        if (isNvidia) return gpuUpper.includes('NVIDIA') || gpuUpper.includes('CUDA');
-        return gpuUpper.includes('AMD') || gpuUpper.includes('ROCM');
+        if (isNvidia) {
+            if (devs.length > 0 && sameBrandCount > 1) return devs.some(d => d === `CUDA${index}`);
+            return devs.some(d => d.startsWith('CUDA')) || gpuUpper.includes('NVIDIA') || gpuUpper.includes('CUDA');
+        }
+        if (isMetal) {
+            return devs.some(d => d.startsWith('METAL')) || gpuUpper.includes('METAL') || gpuUpper.includes('APPLE');
+        }
+        if (devs.length > 0 && sameBrandCount > 1) return devs.some(d => d === `ROCM${index}` || d === `HIP${index}`);
+        return devs.some(d => d.startsWith('ROCM') || d.startsWith('HIP')) || gpuUpper.includes('AMD') || gpuUpper.includes('ROCM');
     });
 
-    const gpuName = data.name || (isNvidia ? 'NVIDIA GPU' : 'AMD GPU');
-    // Trim brand prefixes for cleaner display
+    const defaultName = isNvidia ? 'NVIDIA GPU' : (isMetal ? 'Apple Metal GPU' : 'AMD GPU');
+    const gpuName = data.name || defaultName;
     const cleanName = gpuName.replace(/^NVIDIA\s*/i, '').replace(/^GeForce\s*/i, '').replace(/^AMD\s*/i, '').replace(/^Radeon\s*/i, '').trim();
     const shortName = cleanName.length > 20 ? cleanName.substring(0, 20) + '…' : cleanName;
     const util = data.util || 0;
@@ -1559,28 +1693,33 @@ function updateSingleGpuTile(tile, gpu) {
     const vramPct = memTotal > 0 ? (memUsed / memTotal) * 100 : 0;
     const power = data.power || 0;
 
-    const neonVar = isNvidia ? 'var(--nvidia-neon)' : 'var(--amd-neon)';
-    const glowVar = isNvidia ? 'var(--nvidia-glow)' : 'var(--amd-glow)';
-    const brandLabel = isNvidia ? 'NVIDIA' : 'AMD';
+    const neonVar = isNvidia ? 'var(--nvidia-neon)' : (isMetal ? '#e2e8f0' : 'var(--amd-neon)');
+    const brandBase = isNvidia ? 'NVIDIA' : (isMetal ? 'METAL' : 'AMD');
+    const brandLabel = sameBrandCount > 1 ? `${brandBase} ${index}` : brandBase;
+    const iconClass = isMetal ? 'fa-brands fa-apple' : 'fa-solid fa-microchip';
+    const activeBorder = isNvidia
+        ? 'rgba(118,185,0,0.3)'
+        : (isMetal ? 'rgba(226,232,240,0.3)' : 'rgba(0,243,255,0.3)');
 
     const statusColor = runningModel ? neonVar : 'var(--text-muted)';
     const statusText = runningModel ? runningModel.name.toUpperCase() : 'STANDBY';
+    const memLabel = isMetal ? 'UNIFIED' : 'VRAM';
 
     tile.className = `telemetry-tile ${brand}-tile gpu-tile`;
     tile.innerHTML = `
         <div class="tile-header">
             <div class="tile-label">
-                <div class="tile-icon"><i class="fa-solid fa-microchip" style="${isNvidia ? 'color: var(--nvidia-neon)' : ''}"></i></div>
+                <div class="tile-icon"><i class="${iconClass}" style="${isNvidia ? 'color: var(--nvidia-neon)' : (isMetal ? 'color: #e2e8f0' : '')}"></i></div>
                 <span class="tile-title">${brandLabel}</span>
             </div>
-            <span class="tile-badge" style="color: ${statusColor}; border-color: ${runningModel ? (isNvidia ? 'rgba(118,185,0,0.3)' : 'rgba(0,243,255,0.3)') : 'var(--glass-border)'};">${escapeHtml(statusText)}</span>
+            <span class="tile-badge" style="color: ${statusColor}; border-color: ${runningModel ? activeBorder : 'var(--glass-border)'};">${escapeHtml(statusText)}</span>
         </div>
         <div class="tile-body">
             <div class="circular-gauge">
                 <div class="gauge-ring"></div>
                 <div class="gauge-ring-progress" style="--pct: ${Math.min(100, Math.max(0, util))}"><svg viewBox="0 0 100 100" aria-hidden="true"><path d="M 21.716 78.284 A 40 40 0 1 1 78.284 78.284" pathLength="100"></path></svg></div>
                 <div class="gauge-center">
-                    <span class="gauge-value">${util.toFixed(0)}</span>
+                    <span class="gauge-value">${isMetal && util === 0 ? '--' : util.toFixed(0)}</span>
                     <span class="gauge-unit">UTIL</span>
                     <span class="gauge-subtitle">${escapeHtml(shortName)}</span>
                 </div>
@@ -1594,7 +1733,7 @@ function updateSingleGpuTile(tile, gpu) {
                     <span class="detail-bar-value">${temp > 0 ? temp.toFixed(0) + '°C' : '--°C'}</span>
                 </div>
                 <div class="detail-bar-row">
-                    <span class="detail-label">VRAM</span>
+                    <span class="detail-label">${memLabel}</span>
                     <div class="detail-bar-bg">
                         <div class="detail-bar-fill vram-bar-fill" style="width: ${vramPct}%"></div>
                     </div>
@@ -1731,8 +1870,9 @@ function createModelCardDOM(model) {
     const deviceStr = (Array.isArray(model.devices) && model.devices.length > 0)
         ? model.devices.join(',')
         : 'CPU0';
-    const modelArg = `~/models/${model.filename || ''}`;
-    const mmprojArg = model.mmproj ? ` \\\n  --mmproj ~/models/${model.mmproj}` : '';
+    const dataDirPrefix = (appState.dataDir || '~/models').replace(/\/+$/, '');
+    const modelArg = `${dataDirPrefix}/${model.filename || ''}`;
+    const mmprojArg = model.mmproj ? ` \\\n  --mmproj ${dataDirPrefix}/${model.mmproj}` : '';
     const nglVal = model.nGpuLayers ?? 99;
     const ctxVal = model.ctxSize ?? 16384;
     const npVal = model.nParallel ?? 1;
@@ -1772,6 +1912,25 @@ function createModelCardDOM(model) {
         </div>
         
         <div class="model-desc">${escapeHtml(model.desc)}</div>
+
+        <div class="model-process-stats model-idle-stats" id="idle-stats-${safeId}">
+            <div class="stat-box">
+                <span class="stat-label">Port</span>
+                <span class="stat-value">${escapeHtml(effPort)}</span>
+            </div>
+            <div class="stat-box">
+                <span class="stat-label">GPU Layers</span>
+                <span class="stat-value">${escapeHtml(nglVal)}</span>
+            </div>
+            <div class="stat-box">
+                <span class="stat-label">Parallel</span>
+                <span class="stat-value">${escapeHtml(npVal)}</span>
+            </div>
+            <div class="stat-box">
+                <span class="stat-label">Batch</span>
+                <span class="stat-value">${escapeHtml(model.batchSize ?? 2048)}</span>
+            </div>
+        </div>
 
         <div class="model-command-inspector" id="cmdwrap-${safeId}">
             <button class="cmd-inspect-btn" type="button" aria-expanded="false">
@@ -1853,7 +2012,7 @@ function createModelCardDOM(model) {
     if (cfgBtn) cfgBtn.addEventListener('click', () => openModelEditConfig(model.id));
 
     const logsBtn = card.querySelector('.btn-logs');
-    if (logsBtn) logsBtn.addEventListener('click', () => openConsole(model.id));
+    if (logsBtn) logsBtn.addEventListener('click', () => openConsole(model.id, { userSelected: true }));
 
     const benchBtn = card.querySelector('.btn-bench');
     if (benchBtn) benchBtn.addEventListener('click', () => openBenchmarkModal(model.id));
@@ -1879,6 +2038,7 @@ function updateModelCardDOM(model) {
 
     const statusPill = document.getElementById(`status-${model.id}`);
     const statsBox = document.getElementById(`stats-${model.id}`);
+    const idleStats = document.getElementById(`idle-stats-${model.id}`);
     const uptimeRow = document.getElementById(`uptime-row-${model.id}`);
     const cmdWrap = document.getElementById(`cmdwrap-${model.id}`);
 
@@ -1927,6 +2087,7 @@ function updateModelCardDOM(model) {
         statusPill.innerHTML = '<i class="fa-solid fa-circle-play"></i> RUNNING';
 
         statsBox.style.display = 'grid';
+        if (idleStats) idleStats.style.display = 'none';
         if (uptimeRow) uptimeRow.style.display = 'flex';
         if (cmdWrap) cmdWrap.style.display = 'none';
 
@@ -1982,6 +2143,7 @@ function updateModelCardDOM(model) {
         statusPill.innerHTML = '<i class="fa-solid fa-circle"></i> STOPPED';
 
         statsBox.style.display = 'none';
+        if (idleStats) idleStats.style.display = 'grid';
         if (uptimeRow) uptimeRow.style.display = 'none';
         if (ctxWrap) ctxWrap.style.display = 'none';
 
@@ -2209,7 +2371,7 @@ async function executeModelToggle(modelId) {
             if (Array.isArray(data.warnings) && data.warnings.length > 0) {
                 showToast(data.warnings[0], 'info');
             }
-            openConsole(modelId);
+            openConsole(modelId, { userSelected: true });
         } else if (model.status === 'running') {
             if (toggleBtn) toggleBtn.disabled = true;
             if (statusPill) {
@@ -2247,169 +2409,389 @@ async function executeModelToggle(modelId) {
     }
 }
 
-const CONSOLE_MIN_HEIGHT = 160;
-const CONSOLE_MAX_RATIO = 0.92;
-const CONSOLE_STORAGE_KEY = 'llamashift_console_height';
+const SPLIT_MIN_PCT = 30;
+const SPLIT_MAX_PCT = 78;
+const SPLIT_DEFAULT_PCT = 60;
+const SPLIT_STORAGE_KEY = 'llamashift_dual_split_pct';
+const CONSOLE_COLLAPSED_KEY = 'llamashift_console_collapsed';
 
-function initConsoleResize() {
-    const drawer = document.getElementById('logs-drawer');
-    const handle = document.getElementById('console-resize-handle');
-    const maxBtn = document.getElementById('btn-maximize-console');
-    if (!drawer || !handle) return;
-
-    let isMaximized = false;
-    let savedRestoreHeight = null;
-
-    const getMaxHeight = () => Math.max(CONSOLE_MIN_HEIGHT, Math.floor(window.innerHeight * CONSOLE_MAX_RATIO));
-    const getMaximizedHeight = () => Math.min(getMaxHeight(), Math.floor(window.innerHeight * 0.88));
-    const getDefaultHeight = () => Math.max(CONSOLE_MIN_HEIGHT, Math.min(getMaxHeight(), Math.floor(window.innerHeight * 0.42)));
-    const clampHeight = (h) => Math.max(CONSOLE_MIN_HEIGHT, Math.min(getMaxHeight(), Math.round(h)));
-
-    const updateMaxBtn = () => {
-        if (!maxBtn) return;
-        const icon = maxBtn.querySelector('i');
-        if (isMaximized) {
-            if (icon) icon.className = 'fa-solid fa-down-left-and-up-right-to-center';
-            maxBtn.title = 'Restore logs panel height';
-            maxBtn.setAttribute('aria-label', 'Restore logs panel height');
-        } else {
-            if (icon) icon.className = 'fa-solid fa-up-right-and-down-left-from-center';
-            maxBtn.title = 'Expand logs panel';
-            maxBtn.setAttribute('aria-label', 'Expand logs panel');
+function parseModelSizeMB(model) {
+    if (!model) return 0;
+    const raw = String(model.size || '').trim();
+    const match = raw.match(/^([\d.]+)\s*(TB|T|GB|G|MB|M|KB|K|B)?$/i);
+    if (match) {
+        const val = parseFloat(match[1]);
+        if (Number.isFinite(val) && val > 0) {
+            const unit = (match[2] || 'GB').toUpperCase();
+            if (unit === 'TB' || unit === 'T') return val * 1024 * 1024;
+            if (unit === 'GB' || unit === 'G') return val * 1024;
+            if (unit === 'MB' || unit === 'M') return val;
+            if (unit === 'KB' || unit === 'K') return val / 1024;
+            if (unit === 'B') return val / (1024 * 1024);
         }
-    };
+    }
+    const mem = parseFloat(model.memory);
+    return Number.isFinite(mem) && mem > 0 ? mem : 0;
+}
 
-    const persistHeight = (h) => {
+function pickDefaultLogModel(models) {
+    const list = Array.isArray(models) ? models : [];
+    if (list.length === 0) return null;
+    const running = list.filter(m => m && m.status === 'running');
+    if (running.length === 0) return list[0];
+    let best = running[0];
+    let bestSize = parseModelSizeMB(best);
+    for (let i = 1; i < running.length; i++) {
+        const sz = parseModelSizeMB(running[i]);
+        if (sz > bestSize) {
+            best = running[i];
+            bestSize = sz;
+        }
+    }
+    return best;
+}
+
+function setConsoleCollapsed(collapsed, { save = true } = {}) {
+    const workspace = document.getElementById('dual-workspace');
+    const toggleBtn = document.getElementById('btn-toggle-logs-panel');
+    appState.consoleCollapsed = !!collapsed;
+
+    if (workspace) {
+        workspace.classList.toggle('logs-collapsed', appState.consoleCollapsed);
+    }
+    if (toggleBtn) {
+        toggleBtn.classList.toggle('active', !appState.consoleCollapsed);
+        toggleBtn.title = appState.consoleCollapsed ? 'Show live logs panel' : 'Hide live logs panel';
+    }
+    if (save) {
         try {
-            localStorage.setItem(CONSOLE_STORAGE_KEY, String(h));
+            localStorage.setItem(CONSOLE_COLLAPSED_KEY, appState.consoleCollapsed ? '1' : '0');
         } catch (e) { /* private mode */ }
-    };
+    }
 
-    const readPersistedHeight = () => {
-        try {
-            const raw = localStorage.getItem(CONSOLE_STORAGE_KEY);
-            const parsed = raw ? parseInt(raw, 10) : NaN;
-            return Number.isFinite(parsed) ? parsed : null;
-        } catch (e) {
-            return null;
+    if (appState.consoleCollapsed) {
+        if (appState.logPollIntervalId) {
+            clearInterval(appState.logPollIntervalId);
+            appState.logPollIntervalId = null;
         }
-    };
-
-    const setConsoleHeight = (h, { save = false } = {}) => {
-        const clamped = clampHeight(h);
-        drawer.style.setProperty('--console-height', `${clamped}px`);
-        if (save) persistHeight(clamped);
-        return clamped;
-    };
-
-    // Restore persisted height if available
-    const initialPersisted = readPersistedHeight();
-    if (initialPersisted !== null) {
-        const applied = setConsoleHeight(initialPersisted);
-        isMaximized = applied >= getMaximizedHeight() - 12;
-        if (!isMaximized) savedRestoreHeight = applied;
     } else {
-        savedRestoreHeight = getDefaultHeight();
+        if (appState.activeLogModel) {
+            openConsole(appState.activeLogModel, { silentExpand: true });
+        } else if (appState.models.length > 0) {
+            const preferred = pickDefaultLogModel(appState.models);
+            if (preferred) openConsole(preferred.id, { silentExpand: true, userSelected: false });
+        }
     }
-    updateMaxBtn();
+}
 
-    const toggleMaximize = () => {
-        if (isMaximized) {
-            const restore = savedRestoreHeight !== null ? savedRestoreHeight : getDefaultHeight();
-            isMaximized = false;
-            setConsoleHeight(restore, { save: true });
-        } else {
-            const current = drawer.getBoundingClientRect().height || readPersistedHeight() || getDefaultHeight();
-            savedRestoreHeight = clampHeight(current);
-            isMaximized = true;
-            setConsoleHeight(getMaximizedHeight(), { save: false });
-        }
-        updateMaxBtn();
-    };
-
-    let dragging = false;
-    let activePointerId = null;
-
-    const endDrag = () => {
-        if (!dragging) return;
-        dragging = false;
-        activePointerId = null;
-        drawer.classList.remove('resizing');
-        document.body.classList.remove('console-resizing');
-        window.removeEventListener('pointermove', onPointerMove);
-        window.removeEventListener('pointerup', onPointerUp);
-        window.removeEventListener('pointercancel', onPointerUp);
-        const finalHeight = clampHeight(drawer.getBoundingClientRect().height);
-        setConsoleHeight(finalHeight, { save: true });
-        isMaximized = finalHeight >= getMaximizedHeight() - 12;
-        if (!isMaximized) savedRestoreHeight = finalHeight;
-        updateMaxBtn();
-    };
-
-    const onPointerMove = (e) => {
-        if (!dragging) return;
-        if (activePointerId !== null && e.pointerId !== activePointerId) return;
-        const newHeight = clampHeight(window.innerHeight - e.clientY);
-        drawer.style.setProperty('--console-height', `${newHeight}px`);
-    };
-
-    const onPointerUp = (e) => {
-        if (activePointerId !== null && e.pointerId !== activePointerId) return;
-        endDrag();
-    };
-
-    handle.addEventListener('pointerdown', (e) => {
-        if (e.button !== undefined && e.button !== 0) return;
-        e.preventDefault();
-        dragging = true;
-        activePointerId = e.pointerId;
-        drawer.classList.add('resizing');
-        document.body.classList.add('console-resizing');
-        window.addEventListener('pointermove', onPointerMove);
-        window.addEventListener('pointerup', onPointerUp);
-        window.addEventListener('pointercancel', onPointerUp);
-    });
-
-    handle.addEventListener('dblclick', () => {
-        toggleMaximize();
-    });
-
-    handle.addEventListener('keydown', (e) => {
-        const current = drawer.getBoundingClientRect().height || readPersistedHeight() || getDefaultHeight();
-        let next = null;
-        if (e.key === 'ArrowUp') next = current + 32;
-        else if (e.key === 'ArrowDown') next = current - 32;
-        else if (e.key === 'Home') next = getMaxHeight();
-        else if (e.key === 'End') next = CONSOLE_MIN_HEIGHT;
-        if (next !== null) {
-            e.preventDefault();
-            const applied = setConsoleHeight(next, { save: true });
-            isMaximized = applied >= getMaximizedHeight() - 12;
-            if (!isMaximized) savedRestoreHeight = applied;
-            updateMaxBtn();
-        }
-    });
-
-    if (maxBtn) {
-        maxBtn.addEventListener('click', toggleMaximize);
+function updateActiveLogIndicators() {
+    const model = appState.models.find(m => m.id === appState.activeLogModel);
+    const dot = document.getElementById('console-model-dot');
+    if (dot) {
+        dot.classList.toggle('running', !!(model && model.status === 'running'));
     }
 
-    window.addEventListener('resize', () => {
-        const inlineVal = drawer.style.getPropertyValue('--console-height');
-        if (!inlineVal) return;
-        const parsed = parseInt(inlineVal, 10);
-        if (!Number.isFinite(parsed)) return;
-        const clamped = clampHeight(parsed);
-        if (clamped !== parsed) {
-            drawer.style.setProperty('--console-height', `${clamped}px`);
-        }
+    const select = document.getElementById('log-model-select');
+    if (select && appState.activeLogModel && select.value !== appState.activeLogModel) {
+        select.value = appState.activeLogModel;
+    }
+
+    const modelLabel = document.getElementById('current-log-model');
+    if (modelLabel) {
+        modelLabel.textContent = model ? model.name.toUpperCase() : (appState.activeLogModel ? appState.activeLogModel.toUpperCase() : 'None');
+    }
+
+    document.querySelectorAll('.model-card').forEach(card => {
+        const logsBtn = card.querySelector('.btn-logs');
+        if (!logsBtn) return;
+        const isActive = card.dataset.modelId === appState.activeLogModel;
+        logsBtn.classList.toggle('active-log-btn', isActive);
     });
 }
 
+function syncLogModelDropdown() {
+    const select = document.getElementById('log-model-select');
+    if (!select) return;
+
+    const models = Array.isArray(appState.models) ? appState.models : [];
+    const currentId = appState.activeLogModel;
+    const exists = currentId && models.some(m => m.id === currentId);
+
+    // Rebuild options only when model list or statuses change
+    const signature = models.map(m => `${m.id}:${m.status}:${m.name}`).join('|');
+    if (select.dataset.signature !== signature) {
+        select.dataset.signature = signature;
+        select.innerHTML = '';
+        if (models.length === 0) {
+            const opt = document.createElement('option');
+            opt.value = '';
+            opt.textContent = '-- No Models --';
+            select.appendChild(opt);
+        } else {
+            models.forEach(m => {
+                const opt = document.createElement('option');
+                opt.value = m.id;
+                const statusMarker = m.status === 'running' ? '● ' : '○ ';
+                opt.textContent = `${statusMarker}${m.name || m.id}`;
+                select.appendChild(opt);
+            });
+        }
+    }
+
+    if (!exists) {
+        appState.logModelUserPinned = false;
+    }
+
+    const preferred = pickDefaultLogModel(models);
+    if (preferred && (!exists || (!appState.logModelUserPinned && preferred.id !== appState.activeLogModel))) {
+        if (!appState.consoleCollapsed) {
+            openConsole(preferred.id, { silentExpand: true, userSelected: false });
+            return;
+        }
+        appState.activeLogModel = preferred.id;
+    } else if (!exists && models.length === 0) {
+        appState.activeLogModel = null;
+        if (appState.logPollIntervalId) {
+            clearInterval(appState.logPollIntervalId);
+            appState.logPollIntervalId = null;
+        }
+        appState.rawLogText = '';
+        renderConsoleLogs();
+    }
+
+    updateActiveLogIndicators();
+}
+
+function initDualPanelLogs() {
+    const workspace = document.getElementById('dual-workspace');
+    const splitter = document.getElementById('workspace-splitter');
+    const closeBtn = document.getElementById('btn-close-console');
+    const reopenBtn = document.getElementById('btn-reopen-console');
+    const headerToggleBtn = document.getElementById('btn-toggle-logs-panel');
+    const logSelect = document.getElementById('log-model-select');
+    const filterInput = document.getElementById('console-filter-input');
+    const clearFilterBtn = document.getElementById('btn-clear-log-filter');
+    const wrapBtn = document.getElementById('btn-console-wrap');
+    const autoBtn = document.getElementById('btn-console-autoscroll');
+    const copyBtn = document.getElementById('btn-console-copy');
+    const consoleBody = document.getElementById('console-body');
+
+    const clampSplit = (pct) => Math.max(SPLIT_MIN_PCT, Math.min(SPLIT_MAX_PCT, Math.round(pct * 10) / 10));
+
+    const applySplit = (pct, { save = false } = {}) => {
+        const clamped = clampSplit(pct);
+        if (workspace) {
+            workspace.style.setProperty('--split-left', `${clamped}%`);
+        }
+        if (save) {
+            try {
+                localStorage.setItem(SPLIT_STORAGE_KEY, String(clamped));
+            } catch (e) { /* private mode */ }
+        }
+        return clamped;
+    };
+
+    const readSavedSplit = () => {
+        try {
+            const raw = localStorage.getItem(SPLIT_STORAGE_KEY);
+            const parsed = raw ? parseFloat(raw) : NaN;
+            return Number.isFinite(parsed) ? parsed : SPLIT_DEFAULT_PCT;
+        } catch (e) {
+            return SPLIT_DEFAULT_PCT;
+        }
+    };
+
+    const readSavedCollapsed = () => {
+        try {
+            return localStorage.getItem(CONSOLE_COLLAPSED_KEY) === '1';
+        } catch (e) {
+            return false;
+        }
+    };
+
+    applySplit(readSavedSplit(), { save: false });
+    setConsoleCollapsed(readSavedCollapsed(), { save: false });
+
+    // Splitter drag / dblclick / keyboard resize
+    if (workspace && splitter) {
+        let dragging = false;
+        let activePointerId = null;
+
+        const onPointerMove = (e) => {
+            if (!dragging) return;
+            if (activePointerId !== null && e.pointerId !== activePointerId) return;
+            const rect = workspace.getBoundingClientRect();
+            if (rect.width <= 0) return;
+            const pct = ((e.clientX - rect.left) / rect.width) * 100;
+            applySplit(pct, { save: false });
+        };
+
+        const endDrag = (e) => {
+            if (!dragging) return;
+            if (e && activePointerId !== null && e.pointerId !== undefined && e.pointerId !== activePointerId) return;
+            dragging = false;
+            activePointerId = null;
+            workspace.classList.remove('resizing');
+            document.body.classList.remove('split-resizing');
+            window.removeEventListener('pointermove', onPointerMove);
+            window.removeEventListener('pointerup', endDrag);
+            window.removeEventListener('pointercancel', endDrag);
+            const raw = workspace.style.getPropertyValue('--split-left');
+            const parsed = parseFloat(raw);
+            if (Number.isFinite(parsed)) {
+                applySplit(parsed, { save: true });
+            }
+        };
+
+        splitter.addEventListener('pointerdown', (e) => {
+            if (e.button !== undefined && e.button !== 0) return;
+            e.preventDefault();
+            dragging = true;
+            activePointerId = e.pointerId;
+            workspace.classList.add('resizing');
+            document.body.classList.add('split-resizing');
+            window.addEventListener('pointermove', onPointerMove);
+            window.addEventListener('pointerup', endDrag);
+            window.addEventListener('pointercancel', endDrag);
+        });
+
+        splitter.addEventListener('dblclick', () => {
+            applySplit(SPLIT_DEFAULT_PCT, { save: true });
+        });
+
+        splitter.addEventListener('keydown', (e) => {
+            const current = parseFloat(workspace.style.getPropertyValue('--split-left')) || SPLIT_DEFAULT_PCT;
+            let next = null;
+            if (e.key === 'ArrowLeft') next = current - 3;
+            else if (e.key === 'ArrowRight') next = current + 3;
+            else if (e.key === 'Home') next = SPLIT_MIN_PCT;
+            else if (e.key === 'End') next = SPLIT_MAX_PCT;
+            if (next !== null) {
+                e.preventDefault();
+                applySplit(next, { save: true });
+            }
+        });
+    }
+
+    // Collapse / Reopen controls
+    if (closeBtn) closeBtn.addEventListener('click', closeConsole);
+    if (reopenBtn) reopenBtn.addEventListener('click', () => setConsoleCollapsed(false));
+    if (headerToggleBtn) {
+        headerToggleBtn.addEventListener('click', () => setConsoleCollapsed(!appState.consoleCollapsed));
+    }
+
+    // Model selector dropdown
+    if (logSelect) {
+        logSelect.addEventListener('change', (e) => {
+            const modelId = e.target.value;
+            if (modelId) {
+                openConsole(modelId, { userSelected: true });
+            }
+        });
+    }
+
+    // Log filter input + clear button
+    if (filterInput) {
+        filterInput.addEventListener('input', () => {
+            appState.logFilter = filterInput.value;
+            const wrap = filterInput.closest('.console-filter-wrap');
+            if (wrap) wrap.classList.toggle('has-value', filterInput.value.length > 0);
+            renderConsoleLogs();
+        });
+    }
+    if (clearFilterBtn && filterInput) {
+        clearFilterBtn.addEventListener('click', () => {
+            filterInput.value = '';
+            appState.logFilter = '';
+            const wrap = filterInput.closest('.console-filter-wrap');
+            if (wrap) wrap.classList.remove('has-value');
+            filterInput.focus();
+            renderConsoleLogs();
+        });
+    }
+
+    // Wrap toggle
+    if (wrapBtn && consoleBody) {
+        wrapBtn.addEventListener('click', () => {
+            appState.consoleWrap = !appState.consoleWrap;
+            consoleBody.classList.toggle('no-wrap', !appState.consoleWrap);
+            wrapBtn.classList.toggle('active', appState.consoleWrap);
+        });
+    }
+
+    // Auto-scroll toggle & manual scroll detection
+    if (autoBtn) {
+        autoBtn.addEventListener('click', () => {
+            appState.consoleAutoScroll = !appState.consoleAutoScroll;
+            autoBtn.classList.toggle('active', appState.consoleAutoScroll);
+            if (appState.consoleAutoScroll && consoleBody) {
+                consoleBody.scrollTop = consoleBody.scrollHeight;
+            }
+        });
+    }
+
+    if (consoleBody) {
+        consoleBody.addEventListener('scroll', () => {
+            const distFromBottom = consoleBody.scrollHeight - consoleBody.scrollTop - consoleBody.clientHeight;
+            const atBottom = distFromBottom < 48;
+            if (atBottom && !appState.consoleAutoScroll) {
+                appState.consoleAutoScroll = true;
+                if (autoBtn) autoBtn.classList.add('active');
+            } else if (!atBottom && appState.consoleAutoScroll) {
+                appState.consoleAutoScroll = false;
+                if (autoBtn) autoBtn.classList.remove('active');
+            }
+        }, { passive: true });
+    }
+
+    // Copy logs button
+    if (copyBtn) {
+        copyBtn.addEventListener('click', () => {
+            const text = appState.rawLogText || (document.getElementById('console-content')?.textContent || '');
+            copyTextToClipboard(text).then(() => {
+                showToast('Logs copied to clipboard', 'success');
+            }).catch(() => {
+                showToast('Failed to copy logs', 'error');
+            });
+        });
+    }
+}
+
+function renderConsoleLogs() {
+    const content = document.getElementById('console-content');
+    const body = document.getElementById('console-body');
+    if (!content) return;
+
+    const raw = appState.rawLogText || '';
+    const query = (appState.logFilter || '').trim().toLowerCase();
+
+    let displayText = raw || 'Server log is empty.';
+    if (query && raw) {
+        const matched = raw.split('\n').filter(line => line.toLowerCase().includes(query));
+        displayText = matched.length > 0 ? matched.join('\n') : `No log lines match "${appState.logFilter.trim()}".`;
+    }
+
+    content.textContent = displayText;
+    if (body && (appState.consoleFirstLoad || appState.consoleAutoScroll)) {
+        body.scrollTop = body.scrollHeight;
+    }
+    appState.consoleFirstLoad = false;
+}
+
 /**
- * Open the console/drawer for a model's logs
+ * Open/switch the docked console panel to a model's logs
  */
-function openConsole(modelId) {
+function openConsole(modelId, { silentExpand = false, userSelected = false } = {}) {
+    if (!modelId) return;
+
+    if (userSelected) {
+        appState.logModelUserPinned = true;
+    }
+
+    if (!silentExpand && appState.consoleCollapsed) {
+        setConsoleCollapsed(false);
+    }
+
     if (appState.logPollIntervalId) {
         clearInterval(appState.logPollIntervalId);
         appState.logPollIntervalId = null;
@@ -2417,52 +2799,35 @@ function openConsole(modelId) {
 
     appState.activeLogModel = modelId;
     appState.consoleFirstLoad = true;
-    const model = appState.models.find(m => m.id === modelId);
+    appState.rawLogText = '';
 
-    const modelLabel = document.getElementById('current-log-model') || document.getElementById('console-model-label');
-    const drawer = document.getElementById('logs-drawer');
     const content = document.getElementById('console-content');
-
-    if (modelLabel) {
-        modelLabel.textContent = model ? model.name.toUpperCase() : modelId.toUpperCase();
-    }
-
-    if (drawer) drawer.classList.add('open');
     if (content) content.textContent = 'Opening console log stream...';
+
+    updateActiveLogIndicators();
 
     pollLogs();
     appState.logPollIntervalId = setInterval(pollLogs, 1500);
 }
 
 function closeConsole() {
-    const drawer = document.getElementById('logs-drawer');
-    if (drawer) drawer.classList.remove('open');
-
-    if (appState.logPollIntervalId) {
-        clearInterval(appState.logPollIntervalId);
-        appState.logPollIntervalId = null;
-    }
-    appState.activeLogModel = null;
+    setConsoleCollapsed(true);
 }
 
 async function pollLogs() {
     const requestedModel = appState.activeLogModel;
-    if (!requestedModel) return;
+    if (!requestedModel || appState.consoleCollapsed) return;
 
     try {
-        const res = await apiFetch(`/api/logs?model=${encodeURIComponent(requestedModel)}&lines=150`);
+        const res = await apiFetch(`/api/logs?model=${encodeURIComponent(requestedModel)}&lines=200`);
         if (!res.ok) throw new Error('Log read failure');
         const data = await res.json();
 
-        // Drop stale responses if user switched models or closed drawer mid-flight
-        if (appState.activeLogModel !== requestedModel) return;
+        // Drop stale responses if user switched models or collapsed panel mid-flight
+        if (appState.activeLogModel !== requestedModel || appState.consoleCollapsed) return;
 
-        const content = document.getElementById('console-content');
-        const body = document.getElementById('console-body');
-        const nearBottom = appState.consoleFirstLoad || !body || (body.scrollHeight - body.scrollTop - body.clientHeight < 48);
-        if (content) content.textContent = data.logs || 'Server log is empty.';
-        if (body && nearBottom) body.scrollTop = body.scrollHeight;
-        appState.consoleFirstLoad = false;
+        appState.rawLogText = data.logs || 'Server log is empty.';
+        renderConsoleLogs();
     } catch (err) {
         console.error('Logs polling error:', err);
     }
@@ -2546,7 +2911,7 @@ function handleChatModelChange() {
             <div class="chat-bubble assistant-bubble system-message">
                 <div class="bubble-avatar"><i class="fa-solid fa-robot"></i></div>
                 <div class="bubble-content">
-                    <strong>SAFIYUWS Core Playground</strong>
+                    <strong>LlamaShift Playground</strong>
                     <p>Inference pipeline connected with <strong>${escapeHtml(modelName)}</strong>. Ready for prompts.</p>
                 </div>
             </div>

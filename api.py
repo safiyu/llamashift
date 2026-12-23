@@ -71,9 +71,10 @@ class SwitcherAPIHandler(http.server.BaseHTTPRequestHandler):
         self.send_header('Referrer-Policy', 'strict-origin-when-cross-origin')
         self.send_header('Permissions-Policy', 'geolocation=(), microphone=(), camera=()')
 
-        origin = self.headers.get('Origin', '')
-        allowed_origins = ['http://localhost:9007', 'http://127.0.0.1:9007']
-        if origin in allowed_origins:
+        origin = (self.headers.get('Origin') or '').strip().rstrip('/')
+        from config import get_allowed_origins
+        allowed_origins = get_allowed_origins()
+        if origin and origin in allowed_origins:
             self.send_header('Access-Control-Allow-Origin', origin)
         self.send_header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS, PUT, DELETE, PATCH')
         self.send_header('Access-Control-Allow-Headers', 'Content-Type, X-Pin-Session, Authorization, X-API-Key')
@@ -212,8 +213,9 @@ class SwitcherAPIHandler(http.server.BaseHTTPRequestHandler):
         """Reject obvious browser cross-site / simple-request CSRF attempts on mutating /api/* routes."""
         if not path.startswith("/api/"):
             return True
-        allowed_origins = {"http://localhost:9007", "http://127.0.0.1:9007"}
-        origin = (self.headers.get("Origin") or "").strip()
+        from config import get_allowed_origins
+        allowed_origins = get_allowed_origins()
+        origin = (self.headers.get("Origin") or "").strip().rstrip("/")
         host = (self.headers.get("Host") or "").strip()
         sec_fetch_site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
 
@@ -495,7 +497,7 @@ class SwitcherAPIHandler(http.server.BaseHTTPRequestHandler):
         n_gpu_layers = model_cfg.get("nGpuLayers", DEFAULT_RUNTIME_PARAMS["nGpuLayers"])
         ctx_size = model_cfg.get("ctxSize", DEFAULT_RUNTIME_PARAMS["ctxSize"])
         raw_devices = model_cfg.get("devices")
-        devices_list = [str(d) for d in raw_devices if d] if isinstance(raw_devices, list) else ["ROCm0"]
+        devices_list = [str(d) for d in raw_devices if d] if isinstance(raw_devices, list) else ["CPU0"]
         device_str = ",".join(devices_list) if devices_list else "CPU0"
 
         try:
@@ -881,7 +883,7 @@ class SwitcherAPIHandler(http.server.BaseHTTPRequestHandler):
                 {
                     "id": "qwen36",
                     "name": "Qwen 3.6 35B A3B Vision",
-                    "gpu": "AMD R9700",
+                    "gpu": "GPU 0",
                     "port": 9000,
                     "endpoint": "http://localhost:9000/v1",
                     "dedicated": false,

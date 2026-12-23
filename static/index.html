@@ -9,13 +9,13 @@
     <link href="https://fonts.googleapis.com/css2?family=Fira+Code:wght@400;500;700&family=Outfit:wght@300;400;600;800&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css">
     <link rel="icon" type="image/png" href="logo.png">
-    <link rel="stylesheet" href="variables.css?v=13">
-    <link rel="stylesheet" href="base.css?v=13">
-    <link rel="stylesheet" href="dashboard.css?v=13">
-    <link rel="stylesheet" href="cards.css?v=13">
-    <link rel="stylesheet" href="playground.css?v=13">
-    <link rel="stylesheet" href="config.css?v=13">
-    <link rel="stylesheet" href="footer.css?v=13">
+    <link rel="stylesheet" href="variables.css?v=20">
+    <link rel="stylesheet" href="base.css?v=20">
+    <link rel="stylesheet" href="dashboard.css?v=20">
+    <link rel="stylesheet" href="cards.css?v=20">
+    <link rel="stylesheet" href="playground.css?v=20">
+    <link rel="stylesheet" href="config.css?v=20">
+    <link rel="stylesheet" href="footer.css?v=20">
 </head>
 <body>
     <div class="glow-overlay"></div>
@@ -76,6 +76,9 @@
             </button>
             <button id="btn-config-editor" class="btn btn-secondary btn-glow" title="Config Editor (config.json)">
                 <i class="fa-solid fa-file-code"></i>
+            </button>
+            <button id="btn-toggle-logs-panel" class="btn btn-secondary active" title="Toggle live logs panel">
+                <i class="fa-solid fa-table-columns"></i>
             </button>
         </div>
     </header>
@@ -166,8 +169,9 @@
             </div>
         </section>
 
-        <!-- Models Switchboard -->
-        <section class="switchboard-section">
+        <!-- Dual-Panel Workspace: Model Switchboard | Live Logs -->
+        <div class="dual-workspace" id="dual-workspace">
+            <section class="switchboard-section workspace-panel-models" id="workspace-panel-models">
             <div class="switchboard-header">
                 <h2><i class="fa-solid fa-toggle-on neon-glow-icon"></i> LLM MODEL SWITCHBOARD</h2>
                 <div class="switchboard-info">
@@ -194,28 +198,49 @@
             <div class="models-grid" id="models-grid">
                 <!-- Model cards injected by JS -->
             </div>
-        </section>
-    </main>
+            </section>
 
-    <!-- Console / Live Logs Drawer -->
-    <div id="logs-drawer" class="console-drawer">
-        <div id="console-resize-handle" class="console-resize-handle" role="separator" aria-orientation="horizontal" aria-label="Drag to resize logs panel" title="Drag to resize (double-click to toggle height)" tabindex="0">
-            <span class="console-resize-grip"></span>
-        </div>
-        <div class="console-header">
-            <div class="console-title">
-                <i class="fa-solid fa-terminal"></i>
-                <span>CONSOLE OUTPUT: <span id="current-log-model" class="glow-text">None</span></span>
+            <div id="workspace-splitter" class="workspace-splitter" role="separator" aria-orientation="vertical" aria-label="Resize models and logs panels" title="Drag to resize panels (double-click to reset)" tabindex="0">
+                <span class="workspace-splitter-grip"></span>
             </div>
-            <div class="console-controls">
-                <button id="btn-maximize-console" class="console-btn" title="Expand logs panel" aria-label="Expand logs panel"><i class="fa-solid fa-up-right-and-down-left-from-center"></i></button>
-                <button id="btn-close-console" class="console-btn close-btn" title="Close console"><i class="fa-solid fa-xmark"></i></button>
-            </div>
+
+            <!-- Docked Console / Live Logs Panel (Open by default) -->
+            <aside id="logs-drawer" class="console-panel open" aria-label="Live console logs">
+                <div class="console-header">
+                    <div class="console-title">
+                        <span id="console-model-dot" class="console-status-dot"></span>
+                        <i class="fa-solid fa-terminal"></i>
+                        <span>LOGS</span>
+                        <select id="log-model-select" class="console-model-select" aria-label="Select model logs">
+                            <option value="">-- Select Model --</option>
+                        </select>
+                        <span id="current-log-model" class="sr-only">None</span>
+                    </div>
+                    <div class="console-controls">
+                        <button id="btn-console-copy" class="console-btn" title="Copy logs to clipboard" aria-label="Copy logs"><i class="fa-regular fa-copy"></i></button>
+                        <button id="btn-close-console" class="console-btn close-btn" title="Hide logs panel" aria-label="Hide logs panel"><i class="fa-solid fa-angles-right"></i></button>
+                    </div>
+                </div>
+                <div class="console-toolbar">
+                    <div class="console-filter-wrap">
+                        <i class="fa-solid fa-magnifying-glass"></i>
+                        <input type="text" id="console-filter-input" placeholder="Filter logs..." autocomplete="off" spellcheck="false">
+                        <button id="btn-clear-log-filter" class="console-filter-clear" type="button" title="Clear log filter"><i class="fa-solid fa-xmark"></i></button>
+                    </div>
+                    <button id="btn-console-wrap" class="console-pill-btn active" type="button" title="Toggle line wrapping">WRAP</button>
+                    <button id="btn-console-autoscroll" class="console-pill-btn active" type="button" title="Toggle auto-scroll to latest logs">AUTO</button>
+                </div>
+                <div id="console-body" class="console-body">
+                    <pre id="console-content">Waiting for models to load...</pre>
+                </div>
+            </aside>
+
+            <button id="btn-reopen-console" class="console-reopen-rail" type="button" title="Show live logs panel" aria-label="Show live logs panel">
+                <i class="fa-solid fa-angles-left"></i>
+                <span>LIVE LOGS</span>
+            </button>
         </div>
-        <div id="console-body" class="console-body">
-            <pre id="console-content">Logs will stream here...</pre>
-        </div>
-    </div>
+    </main>
 
     <!-- Chat Playground Drawer -->
     <div id="playground-drawer" class="playground-drawer">
@@ -393,7 +418,7 @@
                     </div>
                     <div class="config-field">
                         <label>Custom Binary Path (optional override)</label>
-                        <input type="text" id="config-binaryPath" placeholder="Leave empty for default ~/llama.cpp/build/bin/llama-server">
+                        <input type="text" id="config-binaryPath" placeholder="Leave empty to use global binaryPath from config.json">
                     </div>
                     <div class="config-field" style="margin-top: 8px;">
                         <label style="display: flex; align-items: center; gap: 8px; cursor: pointer;">
@@ -575,7 +600,7 @@
                     </div>
                     <div class="config-field">
                         <label>Custom Binary Path (optional override)</label>
-                        <input type="text" id="new-model-binaryPath" placeholder="Leave empty for default ~/llama.cpp/build/bin/llama-server">
+                        <input type="text" id="new-model-binaryPath" placeholder="Leave empty to use global binaryPath from config.json">
                     </div>
                     <div class="config-field" style="margin-top: 8px;">
                         <label style="display: flex; align-items: center; gap: 8px; cursor: pointer;">
@@ -788,29 +813,38 @@
         </div>
     </div>
 
-    <!-- Playground Toggle Button -->
-    <button id="btn-playground-toggle" class="footer-playground-btn">
-        <i class="fa-solid fa-comments"></i> PLAYGROUND
-    </button>
-
     <!-- Footer -->
     <footer class="app-footer">
-        <div class="footer-content">
+        <div class="footer-left">
             <span class="footer-brand">LlamaShift</span>
-            <span class="footer-divider">|</span>
-            <span class="footer-version">v0.1.0</span>
-            <span class="footer-divider">|</span>
-            <span class="footer-author">Built by <strong>Safiyu</strong></span>
+            <span class="footer-version" id="app-version">v1.0.0</span>
+            <span class="footer-divider">·</span>
+            <a class="footer-link" href="https://github.com/safiyu/llamashift/blob/main/LICENSE" target="_blank" rel="noopener noreferrer" title="View License">
+                <i class="fa-solid fa-scale-balanced"></i> Apache-2.0
+            </a>
+        </div>
+        <div class="footer-center">
+            <a class="footer-link" href="https://github.com/safiyu/llamashift" target="_blank" rel="noopener noreferrer">
+                <i class="fa-brands fa-github"></i> GitHub
+            </a>
+            <span class="footer-divider">·</span>
+            <a class="footer-link" href="https://github.com/safiyu/llamashift/issues" target="_blank" rel="noopener noreferrer">
+                <i class="fa-regular fa-circle-dot"></i> Issues
+            </a>
+            <span class="footer-divider">·</span>
+            <a class="footer-link" href="/api/health" target="_blank" rel="noopener noreferrer">
+                <i class="fa-solid fa-heart-pulse"></i> Health
+            </a>
+            <span class="footer-divider">·</span>
+            <span class="footer-author">© 2026 <strong>Safiyu</strong></span>
+        </div>
+        <div class="footer-right">
+            <button id="btn-playground-toggle" class="footer-playground-btn" type="button">
+                <i class="fa-solid fa-comments"></i> PLAYGROUND
+            </button>
         </div>
     </footer>
 
-    <style>
-        /* Add bottom padding to body for fixed footer */
-        body {
-            padding-bottom: 60px;
-        }
-    </style>
-
-    <script src="index.js?v=13"></script>
+    <script src="index.js?v=20"></script>
 </body>
 </html>

@@ -48,10 +48,12 @@ def _ws_request_authorized(ws):
             origin_host = parsed_origin.netloc
         except Exception:
             origin_host = ""
-        allowed_origins = {"http://localhost:9007", "http://127.0.0.1:9007"}
+        from config import get_allowed_origins
+        allowed_origins = get_allowed_origins()
+        origin_clean = origin.strip().rstrip("/")
         host_name = host.split(":", 1)[0] if host else ""
         origin_host_name = origin_host.split(":", 1)[0] if origin_host else ""
-        if origin not in allowed_origins and (not host_name or origin_host_name != host_name):
+        if origin_clean not in allowed_origins and (not host_name or origin_host_name != host_name):
             return False
 
     key = _CONFIG.get("managementApiKey") if isinstance(_CONFIG, dict) else None

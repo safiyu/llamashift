@@ -404,79 +404,159 @@
     box-shadow: 0 0 20px rgba(0, 243, 255, 0.2);
 }
 
-/* Console Drawer */
-.console-drawer {
-    position: fixed;
-    bottom: 0;
-    left: 0;
-    right: 0;
-    height: 0;
-    max-height: 0;
-    background: rgba(4, 5, 8, 0.95);
-    border-top: 1px solid var(--glass-border);
-    backdrop-filter: blur(16px);
-    z-index: var(--z-overlay);
-    transition: max-height 0.3s cubic-bezier(0.16, 1, 0.3, 1), height 0.3s cubic-bezier(0.16, 1, 0.3, 1), opacity 0.3s ease;
-    opacity: 0;
-    overflow: hidden;
+/* ======================================== */
+/* Dual-Panel Workspace & Docked Logs Panel */
+/* ======================================== */
+
+.dual-workspace {
+    --split-left: 60%;
     display: flex;
-    flex-direction: column;
-    box-shadow: 0 -8px 32px rgba(0, 0, 0, 0.55);
+    align-items: stretch;
+    width: 100%;
+    flex: 1 1 0%;
+    min-height: 0;
+    border: 1px solid var(--glass-border);
+    border-radius: var(--radius-lg);
+    background: rgba(6, 7, 11, 0.55);
+    overflow: hidden;
+    backdrop-filter: blur(8px);
 }
 
-.console-drawer.open {
-    height: var(--console-height, 42vh);
-    max-height: 92vh;
-    min-height: 160px;
-    opacity: 1;
-}
-
-.console-drawer.resizing {
-    transition: none !important;
+.dual-workspace.resizing {
     user-select: none;
 }
 
-body.console-resizing {
-    cursor: ns-resize !important;
+body.split-resizing {
+    cursor: col-resize !important;
     user-select: none !important;
 }
 
-/* Console Resize Handle */
-.console-resize-handle {
-    height: 10px;
-    width: 100%;
-    flex-shrink: 0;
-    cursor: ns-resize;
+.workspace-panel-models {
+    flex: 0 0 var(--split-left, 60%);
+    min-width: 0;
+    min-height: 0;
+    height: 100%;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    padding: 1rem;
+    scrollbar-width: thin;
+    scrollbar-color: rgba(255, 255, 255, 0.18) transparent;
+}
+
+.workspace-panel-models::-webkit-scrollbar,
+.console-body::-webkit-scrollbar {
+    width: 7px;
+    height: 7px;
+}
+
+.workspace-panel-models::-webkit-scrollbar-track,
+.console-body::-webkit-scrollbar-track {
+    background: transparent;
+}
+
+.workspace-panel-models::-webkit-scrollbar-thumb,
+.console-body::-webkit-scrollbar-thumb {
+    background: rgba(255, 255, 255, 0.18);
+    border-radius: 999px;
+}
+
+.workspace-panel-models::-webkit-scrollbar-thumb:hover,
+.console-body::-webkit-scrollbar-thumb:hover {
+    background: rgba(0, 243, 255, 0.45);
+}
+
+.dual-workspace.logs-collapsed .workspace-panel-models {
+    flex: 1 1 auto;
+}
+
+/* Vertical Draggable Splitter */
+.workspace-splitter {
+    width: 10px;
+    flex: 0 0 10px;
+    cursor: col-resize;
     display: flex;
     align-items: center;
     justify-content: center;
     background: rgba(255, 255, 255, 0.02);
-    border-bottom: 1px solid rgba(255, 255, 255, 0.04);
+    border-left: 1px solid var(--glass-border);
+    border-right: 1px solid var(--glass-border);
     touch-action: none;
     outline: none;
     transition: background 0.15s ease;
 }
 
-.console-resize-handle:hover,
-.console-resize-handle:focus-visible,
-.console-drawer.resizing .console-resize-handle {
+.workspace-splitter:hover,
+.workspace-splitter:focus-visible,
+.dual-workspace.resizing .workspace-splitter {
     background: rgba(0, 243, 255, 0.08);
 }
 
-.console-resize-grip {
-    width: 48px;
-    height: 4px;
+.workspace-splitter-grip {
+    width: 3px;
+    height: 48px;
     border-radius: 999px;
     background: rgba(255, 255, 255, 0.2);
-    transition: background 0.15s ease, width 0.15s ease, box-shadow 0.15s ease;
+    transition: height 0.15s ease, background 0.15s ease, box-shadow 0.15s ease;
 }
 
-.console-resize-handle:hover .console-resize-grip,
-.console-resize-handle:focus-visible .console-resize-grip,
-.console-drawer.resizing .console-resize-grip {
-    width: 68px;
+.workspace-splitter:hover .workspace-splitter-grip,
+.workspace-splitter:focus-visible .workspace-splitter-grip,
+.dual-workspace.resizing .workspace-splitter-grip {
+    height: 72px;
     background: var(--amd-neon);
     box-shadow: 0 0 8px var(--amd-glow);
+}
+
+.dual-workspace.logs-collapsed .workspace-splitter,
+.dual-workspace.logs-collapsed .console-panel {
+    display: none;
+}
+
+/* Docked Console Panel (Panel 2) */
+.console-panel {
+    flex: 1 1 0%;
+    min-width: 260px;
+    min-height: 0;
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+    background: rgba(4, 5, 8, 0.92);
+    overflow: hidden;
+}
+
+/* Collapsed Reopen Rail */
+.console-reopen-rail {
+    display: none;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 0.6rem;
+    width: 34px;
+    flex: 0 0 34px;
+    background: rgba(4, 5, 8, 0.9);
+    border: none;
+    border-left: 1px solid var(--glass-border);
+    color: var(--amd-neon);
+    cursor: pointer;
+    font-size: 0.65rem;
+    font-weight: 700;
+    letter-spacing: 1.5px;
+    font-family: var(--font-sans);
+    transition: var(--transition-quick);
+}
+
+.console-reopen-rail:hover {
+    background: rgba(0, 243, 255, 0.08);
+    color: #fff;
+}
+
+.console-reopen-rail span {
+    writing-mode: vertical-rl;
+    transform: rotate(180deg);
+}
+
+.dual-workspace.logs-collapsed .console-reopen-rail {
+    display: flex;
 }
 
 /* Console Header */
@@ -484,26 +564,68 @@ body.console-resizing {
     display: flex;
     justify-content: space-between;
     align-items: center;
-    padding: 0.6rem 1.2rem;
+    gap: 0.5rem;
+    padding: 0.55rem 0.85rem;
     border-bottom: 1px solid var(--glass-border);
-    background: rgba(0, 0, 0, 0.3);
+    background: rgba(0, 0, 0, 0.35);
     flex-shrink: 0;
 }
 
 .console-title {
     display: flex;
     align-items: center;
-    gap: 0.5rem;
+    gap: 0.45rem;
+    min-width: 0;
+    flex: 1;
     font-size: 0.7rem;
     font-weight: 700;
-    letter-spacing: 1px;
+    letter-spacing: 0.8px;
     color: var(--text-secondary);
-    flex-shrink: 0;
 }
 
 .console-title i {
     color: var(--status-online);
     font-size: 0.8rem;
+    flex-shrink: 0;
+}
+
+.console-status-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--text-muted);
+    flex-shrink: 0;
+}
+
+.console-status-dot.running {
+    background: var(--status-online);
+    box-shadow: 0 0 8px rgba(0, 255, 136, 0.55);
+}
+
+.console-model-select {
+    flex: 1;
+    min-width: 0;
+    max-width: 260px;
+    background: rgba(0, 0, 0, 0.45);
+    border: 1px solid var(--glass-border);
+    border-radius: var(--radius-sm);
+    padding: 0.3rem 0.55rem;
+    color: var(--amd-neon);
+    font-family: var(--font-mono);
+    font-size: 0.7rem;
+    outline: none;
+    cursor: pointer;
+    transition: var(--transition-quick);
+}
+
+.console-model-select:focus {
+    border-color: var(--amd-neon);
+    box-shadow: 0 0 0 2px var(--amd-bg-dim);
+}
+
+.console-model-select option {
+    background: var(--bg-secondary);
+    color: var(--text-primary);
 }
 
 .glow-text {
@@ -514,77 +636,119 @@ body.console-resizing {
 .console-controls {
     display: flex;
     align-items: center;
-    gap: 0.75rem;
-    flex-shrink: 0;
-}
-
-/* Auto-scroll toggle label group - single flex item */
-/* Order in HTML: input, slider, label. Visual order via row-reverse: label (left), slider (right) */
-.console-controls label.toggle-switch {
-    display: inline-flex !important;
-    align-items: center;
     gap: 0.4rem;
     flex-shrink: 0;
-    cursor: pointer;
-    flex-direction: row-reverse;
 }
 
-/* Hidden input - position absolute so it doesn't affect flex layout */
-.console-controls label.toggle-switch input#autoscroll-toggle {
-    position: absolute !important;
-    opacity: 0;
-    width: 0;
-    height: 0;
+/* Console Toolbar (filter + WRAP + AUTO) */
+.console-toolbar {
+    display: flex;
+    align-items: center;
+    gap: 0.4rem;
+    padding: 0.45rem 0.85rem;
+    border-bottom: 1px solid var(--glass-border);
+    background: rgba(0, 0, 0, 0.22);
+    flex-shrink: 0;
+}
+
+.console-filter-wrap {
+    flex: 1;
+    min-width: 0;
+    position: relative;
+    display: flex;
+    align-items: center;
+    background: rgba(0, 0, 0, 0.35);
+    border: 1px solid var(--glass-border);
+    border-radius: var(--radius-sm);
+    transition: var(--transition-quick);
+}
+
+.console-filter-wrap:focus-within {
+    border-color: var(--amd-neon);
+    box-shadow: 0 0 0 2px rgba(0, 243, 255, 0.08);
+}
+
+.console-filter-wrap > .fa-magnifying-glass {
+    position: absolute;
+    left: 0.55rem;
+    color: var(--text-muted);
+    font-size: 0.65rem;
     pointer-events: none;
 }
 
-/* The slider track */
-.console-controls label.toggle-switch .slider {
-    position: relative;
-    display: inline-block !important;
-    width: 36px;
-    height: 20px;
-    background: var(--bg-dim);
-    border-radius: 24px;
-    border: 1px solid var(--glass-border);
-    transition: var(--transition-quick);
-    flex-shrink: 0;
+.console-filter-wrap input {
+    flex: 1;
+    min-width: 0;
+    background: transparent;
+    border: none;
+    outline: none;
+    color: var(--text-primary);
+    font-family: var(--font-mono);
+    font-size: 0.68rem;
+    padding: 0.32rem 1.7rem 0.32rem 1.65rem;
 }
 
-.console-controls label.toggle-switch .slider:before {
-    content: '';
-    position: absolute;
-    width: 14px;
-    height: 14px;
-    left: 2px;
-    top: 50%;
-    transform: translateY(-50%);
-    background: var(--text-muted);
-    border-radius: 50%;
-    transition: var(--transition-quick);
-}
-
-.console-controls label.toggle-switch input#autoscroll-toggle:checked + .slider {
-    background: rgba(0, 255, 136, 0.15);
-    border-color: rgba(0, 255, 136, 0.3);
-}
-
-.console-controls label.toggle-switch input#autoscroll-toggle:checked + .slider:before {
-    transform: translateY(-50%) translateX(16px);
-    background: var(--status-online);
-    box-shadow: 0 0 6px rgba(0, 255, 136, 0.4);
-}
-
-/* Toggle label text */
-.console-controls label.toggle-switch .toggle-label {
-    font-size: 0.6rem;
-    font-weight: 600;
+.console-filter-wrap input::placeholder {
     color: var(--text-muted);
+    font-family: var(--font-sans);
+}
+
+.console-filter-clear {
+    position: absolute;
+    right: 0.25rem;
+    background: transparent;
+    border: none;
+    color: var(--text-muted);
+    cursor: pointer;
+    font-size: 0.62rem;
+    padding: 0.2rem 0.3rem;
+    border-radius: 3px;
+    opacity: 0;
+    visibility: hidden;
+    transition: var(--transition-quick);
+}
+
+.console-filter-wrap.has-value .console-filter-clear {
+    opacity: 1;
+    visibility: visible;
+}
+
+.console-filter-clear:hover {
+    color: var(--text-primary);
+    background: rgba(255, 255, 255, 0.08);
+}
+
+.console-pill-btn {
+    height: 26px;
+    padding: 0 0.55rem;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--glass-border);
+    background: rgba(255, 255, 255, 0.03);
+    color: var(--text-muted);
+    font-size: 0.6rem;
+    font-weight: 700;
     letter-spacing: 0.5px;
-    text-transform: uppercase;
-    user-select: none;
+    font-family: var(--font-sans);
+    cursor: pointer;
     flex-shrink: 0;
-    white-space: nowrap;
+    transition: var(--transition-quick);
+}
+
+.console-pill-btn:hover {
+    color: var(--text-primary);
+    border-color: var(--glass-border-glow);
+}
+
+.console-pill-btn.active {
+    color: var(--amd-neon);
+    border-color: rgba(0, 243, 255, 0.4);
+    background: rgba(0, 243, 255, 0.08);
+}
+
+#btn-console-autoscroll.active {
+    color: var(--status-online);
+    border-color: rgba(0, 255, 136, 0.35);
+    background: rgba(0, 255, 136, 0.08);
 }
 
 /* Console action buttons */
@@ -593,13 +757,13 @@ body.console-resizing {
     border: 1px solid var(--glass-border);
     color: var(--text-muted);
     cursor: pointer;
-    width: 30px;
-    height: 30px;
-    border-radius: var(--radius-md);
+    width: 28px;
+    height: 28px;
+    border-radius: var(--radius-sm);
     display: flex;
     align-items: center;
     justify-content: center;
-    font-size: 0.8rem;
+    font-size: 0.78rem;
     transition: var(--transition-quick);
     flex-shrink: 0;
 }
@@ -611,17 +775,20 @@ body.console-resizing {
 }
 
 .console-btn.close-btn:hover {
-    color: var(--rose-neon);
-    border-color: rgba(255, 51, 102, 0.3);
-    background: rgba(255, 51, 102, 0.1);
+    color: var(--amd-neon);
+    border-color: rgba(0, 243, 255, 0.35);
+    background: rgba(0, 243, 255, 0.08);
 }
 
 /* Console Body */
 .console-body {
-    padding: 0.8rem 1.2rem;
-    overflow-y: auto;
-    flex: 1;
+    padding: 0.75rem 0.95rem;
+    overflow: auto;
+    overscroll-behavior: contain;
+    flex: 1 1 0%;
     min-height: 0;
+    scrollbar-width: thin;
+    scrollbar-color: rgba(255, 255, 255, 0.18) transparent;
 }
 
 .console-body pre {
@@ -632,6 +799,64 @@ body.console-resizing {
     white-space: pre-wrap;
     word-wrap: break-word;
     margin: 0;
+}
+
+.console-body.no-wrap pre {
+    white-space: pre;
+    word-wrap: normal;
+}
+
+/* Responsive stacked fallback on narrow/short screens */
+@media (max-width: 960px), (max-height: 620px) {
+    html,
+    body {
+        height: auto;
+        max-height: none;
+        overflow-y: auto;
+    }
+
+    body {
+        padding-bottom: 52px;
+    }
+
+    .nexus-container {
+        flex: none;
+        overflow: visible;
+    }
+
+    .dual-workspace {
+        flex: none;
+        flex-direction: column;
+        height: auto;
+        min-height: 0;
+    }
+
+    .workspace-panel-models {
+        flex: none;
+        width: 100%;
+        height: auto;
+        overflow-y: visible;
+    }
+
+    .workspace-splitter,
+    .console-reopen-rail {
+        display: none !important;
+    }
+
+    .console-panel {
+        flex: none;
+        width: 100%;
+        min-width: 0;
+        height: 420px;
+        border-top: 1px solid var(--glass-border);
+    }
+
+    .app-footer {
+        position: fixed;
+        bottom: 0;
+        left: 0;
+        right: 0;
+    }
 }
 
 /* ======================================== */
@@ -649,7 +874,7 @@ body.console-resizing {
     background: rgba(6, 7, 10, 0.97);
     border-left: 1px solid var(--glass-border);
     backdrop-filter: blur(16px);
-    z-index: var(--z-overlay);
+    z-index: 120;
     display: flex;
     flex-direction: column;
     transform: translateX(100%);

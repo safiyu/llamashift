@@ -3,35 +3,49 @@
 /* ======================================== */
 
 .app-footer {
-    background: rgba(6, 7, 10, 0.9);
+    background: rgba(6, 7, 10, 0.92);
     border-top: 1px solid var(--glass-border);
-    padding: 0.5rem 1.5rem;
-    text-align: center;
+    padding: 0.4rem 1rem;
     backdrop-filter: blur(8px);
-    position: fixed;
-    bottom: 0;
-    left: 0;
-    right: 0;
+    position: relative;
+    flex-shrink: 0;
     z-index: 50;
-}
-
-.footer-content {
     display: flex;
     align-items: center;
-    justify-content: center;
-    gap: 0.8rem;
+    justify-content: space-between;
+    gap: 0.75rem;
+    flex-wrap: wrap;
+}
+
+.footer-left,
+.footer-center,
+.footer-right {
+    display: flex;
+    align-items: center;
+    gap: 0.55rem;
     font-size: 0.7rem;
     color: var(--text-muted);
+    min-width: 0;
+}
+
+.footer-left {
+    flex-shrink: 0;
+}
+
+.footer-center {
+    flex-wrap: wrap;
+    justify-content: center;
+}
+
+.footer-right {
+    flex-shrink: 0;
 }
 
 .footer-playground-btn {
-    position: fixed;
-    bottom: calc(0.6rem + 0.8rem);
-    right: 1.5rem;
-    z-index: 51;
-    padding: 0.4rem 0.8rem;
+    position: static;
+    padding: 0.28rem 0.7rem;
     border-radius: var(--radius-md);
-    border: 1px solid var(--glass-border);
+    border: 1px solid rgba(0, 243, 255, 0.25);
     background: rgba(0, 243, 255, 0.08);
     color: var(--amd-neon);
     font-size: 0.65rem;
@@ -39,16 +53,17 @@
     letter-spacing: 0.5px;
     cursor: pointer;
     transition: var(--transition-quick);
-    display: flex;
+    display: inline-flex;
     align-items: center;
-    gap: 0.4rem;
+    gap: 0.35rem;
     text-transform: uppercase;
     font-family: var(--font-sans);
+    white-space: nowrap;
 }
 
 .footer-playground-btn:hover {
-    background: rgba(0, 243, 255, 0.15);
-    box-shadow: 0 0 12px rgba(0, 243, 255, 0.2);
+    background: rgba(0, 243, 255, 0.16);
+    box-shadow: 0 0 12px rgba(0, 243, 255, 0.22);
     border-color: var(--amd-neon);
 }
 
@@ -59,19 +74,39 @@
 .footer-brand {
     font-weight: 800;
     font-size: 0.75rem;
-    letter-spacing: 1px;
+    letter-spacing: 0.8px;
     color: var(--amd-neon);
     text-shadow: 0 0 8px var(--amd-glow);
 }
 
 .footer-version {
     font-family: var(--font-mono);
+    font-size: 0.65rem;
     font-weight: 600;
     color: var(--text-secondary);
+    padding: 0.1rem 0.45rem;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.05);
+    border: 1px solid var(--glass-border);
+}
+
+.footer-link {
+    color: var(--text-secondary);
+    text-decoration: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 0.3rem;
+    transition: var(--transition-quick);
+    white-space: nowrap;
+}
+
+.footer-link:hover {
+    color: var(--amd-neon);
 }
 
 .footer-author {
     color: var(--text-secondary);
+    white-space: nowrap;
 }
 
 .footer-author strong {
@@ -80,6 +115,17 @@
 }
 
 .footer-divider {
-    color: rgba(255, 255, 255, 0.1);
+    color: rgba(255, 255, 255, 0.16);
     user-select: none;
+}
+
+@media (max-width: 720px) {
+    .app-footer {
+        padding: 0.4rem 0.75rem;
+        gap: 0.45rem;
+    }
+
+    .footer-center {
+        display: none;
+    }
 }

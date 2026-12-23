@@ -199,6 +199,25 @@ def get_mcp_port():
     return _port_setting("MCP_PORT", "mcpPort", DEFAULT_MCP_PORT)
 
 
+def get_allowed_origins():
+    """Extra allowed CORS/CSRF/WebSocket origins from LLAMASHIFT_ALLOWED_ORIGINS env or config allowedOrigins."""
+    origins = set()
+    env_val = os.environ.get("LLAMASHIFT_ALLOWED_ORIGINS", "")
+    if env_val:
+        for item in env_val.split(","):
+            cleaned = item.strip().rstrip("/")
+            if cleaned:
+                origins.add(cleaned)
+    cfg_origins = (_CONFIG or {}).get("allowedOrigins")
+    if isinstance(cfg_origins, list):
+        for item in cfg_origins:
+            if isinstance(item, str):
+                cleaned = item.strip().rstrip("/")
+                if cleaned:
+                    origins.add(cleaned)
+    return origins
+
+
 def get_drain_timeout():
     """Seconds a model swap waits for in-flight gateway requests (config drainTimeoutSeconds)."""
     try:
